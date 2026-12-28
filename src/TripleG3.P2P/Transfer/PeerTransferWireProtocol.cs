@@ -20,7 +20,8 @@ internal enum PeerTransferFrameKind : byte
     Ping = 13,
     Pong = 14,
     SessionClose = 15,
-    SessionCloseAcknowledgement = 16
+    SessionCloseAcknowledgement = 16,
+    MutualAuthorizationConfirmed = 17
 }
 
 internal readonly record struct PeerTransferFrame(

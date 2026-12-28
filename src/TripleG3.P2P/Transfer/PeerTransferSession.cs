@@ -421,6 +421,9 @@ internal sealed class PeerTransferSession : IPeerTransferSession
             case PeerTransferFrameKind.HelloAcknowledgement:
                 await HandleHelloAcknowledgementAsync(frame, cancellationToken).ConfigureAwait(false);
                 return;
+            case PeerTransferFrameKind.MutualAuthorizationConfirmed:
+                HandleMutualAuthorizationConfirmed(frame);
+                return;
             case PeerTransferFrameKind.SessionClose:
                 await HandleSessionCloseAsync(cancellationToken).ConfigureAwait(false);
                 return;
@@ -508,8 +511,11 @@ internal sealed class PeerTransferSession : IPeerTransferSession
             return;
         }
 
-        TransitionSession(PeerTransferSessionState.Connected, string.Empty);
-        handshakeCompletion.TrySetResult(acknowledgement);
+        if (!authorizeRemoteAcknowledgement)
+        {
+            TransitionSession(PeerTransferSessionState.Connected, string.Empty);
+            handshakeCompletion.TrySetResult(acknowledgement);
+        }
     }
 
     private async Task HandleHelloAcknowledgementAsync(PeerTransferFrame frame, CancellationToken cancellationToken)
@@ -552,8 +558,19 @@ internal sealed class PeerTransferSession : IPeerTransferSession
                 return;
             }
         }
+        if (authorizeRemoteAcknowledgement)
+            await SendControlAsync(PeerTransferFrameKind.MutualAuthorizationConfirmed, Guid.Empty, ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
         TransitionSession(PeerTransferSessionState.Connected, string.Empty);
         handshakeCompletion.TrySetResult(acknowledgement);
+    }
+
+    private void HandleMutualAuthorizationConfirmed(PeerTransferFrame frame)
+    {
+        if (!authorizeRemoteAcknowledgement || initiator || Snapshot.State != PeerTransferSessionState.Connecting ||
+            frame.TransferId != Guid.Empty || !frame.Payload.IsEmpty)
+            throw new InvalidDataException("Unexpected mutual authorization confirmation.");
+        TransitionSession(PeerTransferSessionState.Connected, string.Empty);
+        handshakeCompletion.TrySetResult(new PeerTransferHelloAcknowledgement(true, string.Empty, options.LocalDeviceId, options.RemoteDeviceId));
     }
 
     private async Task HandleTransferOpenAsync(PeerTransferFrame frame, CancellationToken cancellationToken)

@@ -119,6 +119,9 @@ public sealed class PeerTransferSessionIntegrationTests
         {
             Task<IPeerTransferSession> rejected = rejectSender ? connect : accept;
             Assert.IsType<InvalidOperationException>(await Record.ExceptionAsync(() => rejected));
+            Assert.NotNull(await Record.ExceptionAsync(() => rejectSender ? accept : connect));
+            Assert.False(accept.IsCompletedSuccessfully);
+            Assert.False(connect.IsCompletedSuccessfully);
         }
         finally
         {
