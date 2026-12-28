@@ -7,11 +7,12 @@ namespace TripleG3.P2P.Transfer;
 
 internal sealed class PeerTransferSession : IPeerTransferSession
 {
-    private readonly TcpClient client;
-    private readonly NetworkStream stream;
+    private readonly TcpClient? client;
+    private readonly Stream stream;
     private readonly PeerTransferSessionOptions options;
     private readonly PeerTransferFrameProtector frameProtector;
     private readonly bool initiator;
+    private readonly bool authorizeRemoteAcknowledgement;
     private readonly CancellationTokenSource lifetimeCancellation = new();
     private readonly Channel<QueuedFrame> controlFrames = Channel.CreateUnbounded<QueuedFrame>(new UnboundedChannelOptions
     {
@@ -33,17 +34,17 @@ internal sealed class PeerTransferSession : IPeerTransferSession
     private int terminated;
     private int disposed;
 
-    private PeerTransferSession(TcpClient client, PeerTransferSessionOptions options, bool initiator)
+    private PeerTransferSession(Stream stream, TcpClient? client, PeerTransferSessionOptions options, bool initiator)
     {
-        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
         this.client = client;
+        this.stream = stream;
         this.options = options;
         frameProtector = new PeerTransferFrameProtector(options);
         this.initiator = initiator;
-        client.NoDelay = true;
-        stream = client.GetStream();
+        authorizeRemoteAcknowledgement = client is null;
         dataFrames = Channel.CreateBounded<QueuedFrame>(new BoundedChannelOptions(options.MaximumQueuedDataFrames)
         {
             FullMode = BoundedChannelFullMode.Wait,
@@ -92,7 +93,15 @@ internal sealed class PeerTransferSession : IPeerTransferSession
         bool initiator,
         CancellationToken cancellationToken)
     {
-        PeerTransferSession session = new(client, options, initiator);
+        ArgumentNullException.ThrowIfNull(client);
+        client.NoDelay = true;
+        return await CreateAsync(client.GetStream(), client, options, initiator, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<IPeerTransferSession> CreateAsync(
+        Stream stream, TcpClient? client, PeerTransferSessionOptions options, bool initiator, CancellationToken cancellationToken)
+    {
+        PeerTransferSession session = new(stream, client, options, initiator);
         try
         {
             await session.StartAsync(cancellationToken).ConfigureAwait(false);
@@ -408,7 +417,7 @@ internal sealed class PeerTransferSession : IPeerTransferSession
                 await HandleHelloAsync(frame, cancellationToken).ConfigureAwait(false);
                 return;
             case PeerTransferFrameKind.HelloAcknowledgement:
-                HandleHelloAcknowledgement(frame);
+                await HandleHelloAcknowledgementAsync(frame, cancellationToken).ConfigureAwait(false);
                 return;
             case PeerTransferFrameKind.SessionClose:
                 await HandleSessionCloseAsync(cancellationToken).ConfigureAwait(false);
@@ -501,7 +510,7 @@ internal sealed class PeerTransferSession : IPeerTransferSession
         handshakeCompletion.TrySetResult(acknowledgement);
     }
 
-    private void HandleHelloAcknowledgement(PeerTransferFrame frame)
+    private async Task HandleHelloAcknowledgementAsync(PeerTransferFrame frame, CancellationToken cancellationToken)
     {
         if (!initiator || Snapshot.State != PeerTransferSessionState.Connecting || frame.TransferId != Guid.Empty)
         {
@@ -527,6 +536,20 @@ internal sealed class PeerTransferSession : IPeerTransferSession
             return;
         }
 
+        if (authorizeRemoteAcknowledgement)
+        {
+            PeerTransferSessionAuthorization authorization = await options.Authorizer!.AuthorizeAsync(
+                new PeerTransferSessionHello(options.SessionId, options.RemoteDeviceId, options.LocalDeviceId, options.SessionGrant),
+                cancellationToken).ConfigureAwait(false);
+            if (!authorization.Accepted)
+            {
+                InvalidOperationException error = new(string.IsNullOrWhiteSpace(authorization.Reason)
+                    ? "The remote peer was not authorized." : authorization.Reason);
+                handshakeCompletion.TrySetException(error);
+                FailSession(error.Message);
+                return;
+            }
+        }
         TransitionSession(PeerTransferSessionState.Connected, string.Empty);
         handshakeCompletion.TrySetResult(acknowledgement);
     }
@@ -815,8 +838,10 @@ internal sealed class PeerTransferSession : IPeerTransferSession
             return;
         }
 
-        QueuedFrame frame = new(new PeerTransferFrame(PeerTransferFrameKind.Data, options.SessionId, transferId, data.ToArray()), null);
+        TaskCompletionSource<bool> written = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        QueuedFrame frame = new(new PeerTransferFrame(PeerTransferFrameKind.Data, options.SessionId, transferId, data.ToArray()), written);
         await EnqueueAsync(dataFrames.Writer, frame, cancellationToken).ConfigureAwait(false);
+        await written.Task.WaitAsync(lifetimeCancellation.Token).ConfigureAwait(false);
     }
 
     internal Task SendSenderCompletedAsync(Guid transferId, CancellationToken cancellationToken) =>
@@ -1040,7 +1065,8 @@ internal sealed class PeerTransferSession : IPeerTransferSession
         dataFrames.Writer.TryComplete(exception);
         FailQueuedFrames(controlFrames.Reader, exception);
         FailQueuedFrames(dataFrames.Reader, exception);
-        client.Dispose();
+        stream.Dispose();
+        client?.Dispose();
     }
 
     private static void FailQueuedFrames(ChannelReader<QueuedFrame> reader, Exception exception)
@@ -1078,6 +1104,7 @@ internal sealed class PeerTransferSession : IPeerTransferSession
         private readonly TaskCompletionSource<PeerTransferOpenAcknowledgement> openAcknowledgement = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<PeerTransferSnapshot> terminalCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly SemaphoreSlim queryGate = new(1, 1);
+        private readonly SemaphoreSlim sendGate = new(1, 1);
         private readonly object operationGate = new();
         private PeerTransferSnapshot snapshot;
         private Guid localCancellationRequestId;
@@ -1142,9 +1169,14 @@ internal sealed class PeerTransferSession : IPeerTransferSession
                 throw new InvalidOperationException("Only the sending peer can write payload data.");
             }
 
-            EnsureStreaming();
-            await owner.SendDataAsync(Descriptor.TransferId, data, cancellationToken).ConfigureAwait(false);
-            AddTransferredBytes(data.Length);
+            await sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                EnsureStreaming();
+                await owner.SendDataAsync(Descriptor.TransferId, data, cancellationToken).ConfigureAwait(false);
+                AddTransferredBytes(data.Length);
+            }
+            finally { sendGate.Release(); }
         }
 
         public async IAsyncEnumerable<ReadOnlyMemory<byte>> ReadAllAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
@@ -1165,11 +1197,21 @@ internal sealed class PeerTransferSession : IPeerTransferSession
         {
             if (isSender)
             {
-                bool sendCompletion = BeginSenderCompletion();
-                if (sendCompletion)
+                await sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    await owner.SendSenderCompletedAsync(Descriptor.TransferId, cancellationToken).ConfigureAwait(false);
+                    bool sendCompletion = BeginSenderCompletion();
+                    if (sendCompletion)
+                    {
+                        try { await owner.SendSenderCompletedAsync(Descriptor.TransferId, cancellationToken).ConfigureAwait(false); }
+                        catch
+                        {
+                            owner.FailSession("Sender completion could not be confirmed.");
+                            throw;
+                        }
+                    }
                 }
+                finally { sendGate.Release(); }
 
                 PeerTransferSnapshot terminal = await terminalCompletion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
                 ThrowIfNotCompleted(terminal);

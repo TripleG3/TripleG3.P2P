@@ -1,5 +1,11 @@
 # TripleG3.P2P
 
+## Authenticated peer transfer sessions
+
+`PeerTransferSessionFactory.ConnectAuthenticatedAsync` and `AcceptAuthenticatedAsync` accept an already-established, mutually authenticated, encrypted `SslStream`. The host must validate the peer certificate against the intended device and supply an `IPeerTransferSessionAuthorizer` on **both** peers; the library does not provide identity enrollment, certificate pinning, revocation, discovery, or user consent. The TLS stream is owned by the session once arguments are validated, including on handshake failure. Rejected arguments leave ownership with the caller.
+
+A completed `SendAsync` has written that chunk to the underlying stream, not confirmed remote receipt or durable storage. Sends and sender completion are serialized per transfer, so completion cannot overtake a successful earlier send; cancellation after a chunk is enqueued cannot retract the chunk. Receivers must independently validate length, integrity and current authorization before acknowledging completion. Legacy `ConnectAsync` and `AcceptAsync` retain their existing TCP behavior, including a plaintext initial grant and optional authorizer; do not use those APIs where handshake confidentiality or mandatory authorization is required.
+
 ## Quick Glance Examples
 
 ### [UDP Example](#wire-format-udp)
