@@ -3,8 +3,8 @@ using System.Threading.Channels;
 namespace TripleG3.P2P.Transfer;
 
 // Internal ownership/credit primitive only. It neither serializes credit on the wire nor authenticates
-// a peer. One credit permits one nonempty frame of at most MaximumFrameBytes. Offers must be capped
-// to a session-wide memory budget before constructing queues. Enqueue must be called in wire order.
+// a peer. One credit permits one nonempty frame of at most MaximumFrameBytes. Queues for the same
+// session must share a budget. Enqueue must be called in wire order.
 internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
 {
     private readonly object gate = new();
@@ -15,17 +15,19 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
         AllowSynchronousContinuations = false
     });
     private readonly int maximumFrameBytes;
+    private readonly PeerTransferV2ReceiveBudget.Reservation reservation;
     private readonly HashSet<Lease> outstanding = [];
+    private TaskCompletionSource<bool> creditChanged = NewSignal();
     private int availableCredits;
     private int returnableCredits;
     private bool completed;
     private bool disposed;
     private Exception? failure;
 
-    internal PeerTransferV2CreditReceiveQueue(int negotiatedCredits, int maximumFrameBytes)
+    internal PeerTransferV2CreditReceiveQueue(PeerTransferV2ReceiveBudget budget, int negotiatedCredits, int maximumFrameBytes)
     {
-        if (negotiatedCredits is < 1 or > 1024) throw new ArgumentOutOfRangeException(nameof(negotiatedCredits));
-        if (maximumFrameBytes is < 1 or > 16 * 1024 * 1024) throw new ArgumentOutOfRangeException(nameof(maximumFrameBytes));
+        ArgumentNullException.ThrowIfNull(budget);
+        reservation = budget.Reserve(negotiatedCredits, maximumFrameBytes);
         availableCredits = negotiatedCredits;
         this.maximumFrameBytes = maximumFrameBytes;
     }
@@ -51,8 +53,8 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
     }
 
     // Reading transfers ownership, but does not return credit. The caller must dispose the lease only
-    // after it has stopped using its buffer. A saved ReadOnlyMemory cannot be revoked by disposal;
-    // retaining it after lease release violates the contract and defeats the library memory bound.
+    // after it has stopped using its buffer, even after queue teardown. A saved ReadOnlyMemory
+    // cannot be revoked by disposal; retaining it after release defeats the library memory bound.
     internal async ValueTask<Lease?> ReadAsync(CancellationToken cancellationToken = default)
     {
         while (true)
@@ -70,6 +72,25 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
         }
     }
 
+    // Notification is advisory: another caller can take the credits before this waiter resumes.
+    // Cancellation does not change credit state. Completion, failure, and disposal wake waiters.
+    internal async Task WaitForReturnedCreditsAsync(CancellationToken cancellationToken = default)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Task signal;
+            lock (gate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                ThrowIfUnavailable();
+                if (returnableCredits > 0) return;
+                signal = creditChanged.Task;
+            }
+            await signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     // The caller serializes credit with subsequent inbound dispatch: once taken, credits count as
     // advertised. An uncertain/cancelled credit write requires closing the connection; never retry.
     // The caller must stop taking/issuing credits before sending or processing terminal frames.
@@ -81,6 +102,7 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
             int credits = returnableCredits;
             returnableCredits = 0;
             availableCredits += credits;
+            if (credits != 0) creditChanged = NewSignal();
             return credits;
         }
     }
@@ -94,7 +116,9 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
             if (completed) return;
             completed = true;
             returnableCredits = 0;
+            creditChanged.TrySetResult(true);
             queue.Writer.TryComplete();
+            ReleaseBudgetIfFinished();
         }
     }
 
@@ -114,7 +138,12 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
         {
             if (!lease.TryRelease()) return;
             outstanding.Remove(lease);
-            if (!disposed && failure is null && !completed) returnableCredits++;
+            if (!disposed && failure is null && !completed)
+            {
+                returnableCredits++;
+                creditChanged.TrySetResult(true);
+            }
+            ReleaseBudgetIfFinished();
         }
     }
 
@@ -130,11 +159,22 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
         failure = error;
         completed = true;
         returnableCredits = 0;
-        while (queue.Reader.TryRead(out _)) { }
-        foreach (Lease lease in outstanding) lease.TryRelease();
-        outstanding.Clear();
+        creditChanged.TrySetResult(true);
+        while (queue.Reader.TryRead(out Lease? lease))
+        {
+            lease.TryRelease();
+            outstanding.Remove(lease);
+        }
         queue.Writer.TryComplete();
+        ReleaseBudgetIfFinished();
     }
+
+    private void ReleaseBudgetIfFinished()
+    {
+        if (completed && outstanding.Count == 0) reservation.Dispose();
+    }
+
+    private static TaskCompletionSource<bool> NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     internal sealed class Lease : IDisposable
     {
