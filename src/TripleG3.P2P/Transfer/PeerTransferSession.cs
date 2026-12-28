@@ -335,7 +335,7 @@ internal sealed class PeerTransferSession : IPeerTransferSession
                     throw new InvalidDataException("The peer transfer frame belongs to a different session.");
                 }
 
-                if (RequiresProtection(frame.Kind))
+                if (!authorizeRemoteAcknowledgement && RequiresProtection(frame.Kind))
                 {
                     frame = frame with { Payload = frameProtector.Unprotect(frame) };
                 }
@@ -938,7 +938,7 @@ internal sealed class PeerTransferSession : IPeerTransferSession
         try
         {
             PeerTransferFrame frame = queued.Frame;
-            if (RequiresProtection(frame.Kind))
+            if (!authorizeRemoteAcknowledgement && RequiresProtection(frame.Kind))
             {
                 frame = frame with { Payload = frameProtector.Protect(frame) };
             }

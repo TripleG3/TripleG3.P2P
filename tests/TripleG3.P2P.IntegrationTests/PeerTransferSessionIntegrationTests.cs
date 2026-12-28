@@ -91,6 +91,41 @@ public sealed class PeerTransferSessionIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task Authenticated_session_rejects_a_mismatched_grant_before_admission()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(8));
+        using var certificate = CreateCertificate();
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using TcpClient client = new();
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, deadline.Token);
+        using TcpClient server = await listener.AcceptTcpClientAsync(deadline.Token);
+        await using SslStream outbound = new(client.GetStream(), false, (_, _, _, _) => true);
+        await using SslStream inbound = new(server.GetStream(), false, (_, _, _, _) => true);
+        await Task.WhenAll(inbound.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        { ServerCertificate = certificate, ClientCertificateRequired = true }, deadline.Token),
+            outbound.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            { TargetHost = "fixture", ClientCertificates = new X509CertificateCollection { certificate } }, deadline.Token));
+        Guid id = Guid.NewGuid();
+        var senderOptions = CreateOptions(id, "a", "b") with { SessionGrant = "different-grant" };
+        var receiverOptions = CreateOptions(id, "b", "a") with { Authorizer = new ExactGrantAuthorizer("integration-test-grant") };
+        PeerTransferSessionFactory factory = new();
+        Task<IPeerTransferSession> accept = factory.AcceptAuthenticatedAsync(inbound, receiverOptions, deadline.Token);
+        Task<IPeerTransferSession> connect = factory.ConnectAuthenticatedAsync(outbound, senderOptions, deadline.Token);
+        try
+        {
+            Assert.NotNull(await Record.ExceptionAsync(() => Task.WhenAll(accept, connect)));
+            Assert.False(accept.IsCompletedSuccessfully);
+            Assert.False(connect.IsCompletedSuccessfully);
+        }
+        finally
+        {
+            if (accept.IsCompletedSuccessfully) await (await accept).DisposeAsync();
+            if (connect.IsCompletedSuccessfully) await (await connect).DisposeAsync();
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -253,6 +288,12 @@ public sealed class PeerTransferSessionIntegrationTests
         {
             cancelled.TrySetResult(transfer.Snapshot.TransferId);
         }
+    }
+
+    private sealed class ExactGrantAuthorizer(string expected) : IPeerTransferSessionAuthorizer
+    {
+        public ValueTask<PeerTransferSessionAuthorization> AuthorizeAsync(PeerTransferSessionHello hello, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(hello.SessionGrant == expected ? PeerTransferSessionAuthorization.Allow() : PeerTransferSessionAuthorization.Deny("fixture grant mismatch"));
     }
 
     private sealed class DecisionAuthorizer(bool allow) : IPeerTransferSessionAuthorizer
