@@ -4,6 +4,10 @@ on:
   push:
     branches: [ main ]
 
+concurrency:
+  group: nuget-publish-main
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -44,8 +48,16 @@ jobs:
         run: |
           [xml]$project = Get-Content -LiteralPath $env:PROJECT_PATH
           $baseVersion = [Version]$project.Project.PropertyGroup.Version
-          $version = "$($baseVersion.Major).$($baseVersion.Minor).$env:GITHUB_RUN_NUMBER"
-          Write-Host "Resolved release package version: $version (base $baseVersion)"
+          # This workflow was renamed when trusted publishing was enabled, resetting its run number.
+          # Preserve the previous 1.2 release sequence instead of publishing below 1.2.21.
+          $patch = [int]$env:GITHUB_RUN_NUMBER + 25
+          $version = "$($baseVersion.Major).$($baseVersion.Minor).$patch"
+          $packageIndex = Invoke-RestMethod -Uri 'https://api.nuget.org/v3-flatcontainer/tripleg3.p2p/index.json' -ErrorAction Stop
+          $latestStable = @($packageIndex.versions | Where-Object { $_ -match '^\d+\.\d+\.\d+$' } | ForEach-Object { [Version]$_ } | Sort-Object -Descending)[0]
+          if ($null -eq $latestStable -or [Version]$version -le $latestStable) {
+            throw "Candidate version $version must be newer than NuGet's latest stable version $latestStable."
+          }
+          Write-Host "Resolved release package version: $version (base $baseVersion; workflow offset 25)"
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build package project (Release)
