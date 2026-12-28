@@ -314,6 +314,8 @@ internal sealed class PeerTransferSession : IPeerTransferSession
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            if (handshakeCompletion.Task.IsCompleted)
+                await handshakeCompletion.Task.ConfigureAwait(false);
             FailSession("Timed out waiting for the peer transfer session handshake.");
             throw new TimeoutException("Timed out waiting for the peer transfer session handshake.");
         }

@@ -13,8 +13,10 @@ namespace TripleG3.P2P.IntegrationTests;
 
 public sealed class PeerTransferSessionIntegrationTests
 {
-    [Fact]
-    public async Task Authenticated_tls_session_delivers_all_chunks_before_completion_without_receiver_barrier()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Authenticated_tls_session_delivers_all_chunks_before_completion_without_receiver_barrier(bool concurrent)
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
         using var certificate = CreateCertificate();
@@ -50,10 +52,31 @@ public sealed class PeerTransferSessionIntegrationTests
         receiver.InboundTransferOpened += transfer => _ = ReceiveAsync(transfer);
         byte[] expected = RandomNumberGenerator.GetBytes(256 * 1024);
         IPeerTransfer outgoing = await sender.OpenTransferAsync(CreateDescriptor("ordered", expected.Length), deadline.Token);
-        for (int offset = 0; offset < expected.Length; offset += 4096)
-            await outgoing.SendAsync(expected.AsMemory(offset, 4096), deadline.Token);
-        await outgoing.CompleteAsync(deadline.Token);
-        Assert.Equal(expected, await receipt.Task.WaitAsync(deadline.Token));
+        if (concurrent)
+        {
+            var writes = Enumerable.Range(0, expected.Length / 4096)
+                .Select(index => outgoing.SendAsync(expected.AsMemory(index * 4096, 4096), deadline.Token)).ToArray();
+            Task completion = outgoing.CompleteAsync(deadline.Token);
+            await Task.WhenAll(writes);
+            await completion;
+        }
+        else
+        {
+            for (int offset = 0; offset < expected.Length; offset += 4096)
+                await outgoing.SendAsync(expected.AsMemory(offset, 4096), deadline.Token);
+            await outgoing.CompleteAsync(deadline.Token);
+        }
+        byte[] actual = await receipt.Task.WaitAsync(deadline.Token);
+        if (concurrent)
+        {
+            Assert.Equal(expected.Length, actual.Length);
+            string[] expectedChunks = Enumerable.Range(0, expected.Length / 4096)
+                .Select(index => Convert.ToHexString(SHA256.HashData(expected.AsSpan(index * 4096, 4096)))).Order().ToArray();
+            string[] actualChunks = Enumerable.Range(0, actual.Length / 4096)
+                .Select(index => Convert.ToHexString(SHA256.HashData(actual.AsSpan(index * 4096, 4096)))).Order().ToArray();
+            Assert.Equal(expectedChunks, actualChunks);
+        }
+        else Assert.Equal(expected, actual);
 
         async Task ReceiveAsync(IPeerTransfer incoming)
         {
@@ -65,6 +88,43 @@ public sealed class PeerTransferSessionIntegrationTests
                 receipt.TrySetResult(result.ToArray());
             }
             catch (Exception error) { receipt.TrySetException(error); }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Authenticated_session_denies_when_either_host_rejects(bool rejectSender)
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(8));
+        using var certificate = CreateCertificate();
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using TcpClient client = new();
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, deadline.Token);
+        using TcpClient server = await listener.AcceptTcpClientAsync(deadline.Token);
+        await using SslStream outbound = new(client.GetStream(), false, (_, _, _, _) => true);
+        await using SslStream inbound = new(server.GetStream(), false, (_, _, _, _) => true);
+        await Task.WhenAll(inbound.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        { ServerCertificate = certificate, ClientCertificateRequired = true }, deadline.Token),
+            outbound.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            { TargetHost = "fixture", ClientCertificates = new X509CertificateCollection { certificate } }, deadline.Token));
+        Guid id = Guid.NewGuid();
+        var senderOptions = CreateOptions(id, "a", "b") with { Authorizer = new DecisionAuthorizer(!rejectSender) };
+        var receiverOptions = CreateOptions(id, "b", "a") with { Authorizer = new DecisionAuthorizer(rejectSender) };
+        PeerTransferSessionFactory factory = new();
+        Task<IPeerTransferSession> accept = factory.AcceptAuthenticatedAsync(inbound, receiverOptions, deadline.Token);
+        Task<IPeerTransferSession> connect = factory.ConnectAuthenticatedAsync(outbound, senderOptions, deadline.Token);
+        try
+        {
+            Task<IPeerTransferSession> rejected = rejectSender ? connect : accept;
+            Assert.IsType<InvalidOperationException>(await Record.ExceptionAsync(() => rejected));
+        }
+        finally
+        {
+            await Record.ExceptionAsync(() => Task.WhenAll(accept, connect));
+            if (accept.IsCompletedSuccessfully) await (await accept).DisposeAsync();
+            if (connect.IsCompletedSuccessfully) await (await connect).DisposeAsync();
         }
     }
 
@@ -190,6 +250,12 @@ public sealed class PeerTransferSessionIntegrationTests
         {
             cancelled.TrySetResult(transfer.Snapshot.TransferId);
         }
+    }
+
+    private sealed class DecisionAuthorizer(bool allow) : IPeerTransferSessionAuthorizer
+    {
+        public ValueTask<PeerTransferSessionAuthorization> AuthorizeAsync(PeerTransferSessionHello hello, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(allow ? PeerTransferSessionAuthorization.Allow() : PeerTransferSessionAuthorization.Deny("fixture denied"));
     }
 
     private sealed class RecordingAuthorizer : IPeerTransferSessionAuthorizer
