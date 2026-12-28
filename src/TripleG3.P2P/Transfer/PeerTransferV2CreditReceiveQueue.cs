@@ -16,6 +16,7 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
     });
     private readonly int maximumFrameBytes;
     private readonly PeerTransferV2ReceiveBudget.Reservation reservation;
+    private readonly bool retainBudgetUntilDispose;
     private readonly HashSet<Lease> outstanding = [];
     private TaskCompletionSource<bool> creditChanged = NewSignal();
     private int availableCredits;
@@ -24,10 +25,11 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
     private bool disposed;
     private Exception? failure;
 
-    internal PeerTransferV2CreditReceiveQueue(PeerTransferV2ReceiveBudget budget, int negotiatedCredits, int maximumFrameBytes)
+    internal PeerTransferV2CreditReceiveQueue(PeerTransferV2ReceiveBudget budget, int negotiatedCredits, int maximumFrameBytes, bool retainBudgetUntilDispose = false)
     {
         ArgumentNullException.ThrowIfNull(budget);
         reservation = budget.Reserve(negotiatedCredits, maximumFrameBytes);
+        this.retainBudgetUntilDispose = retainBudgetUntilDispose;
         availableCredits = negotiatedCredits;
         this.maximumFrameBytes = maximumFrameBytes;
     }
@@ -49,6 +51,25 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
             outstanding.Add(lease);
             availableCredits--;
             if (!queue.Writer.TryWrite(lease)) throw new InvalidOperationException("The receive queue unexpectedly closed.");
+        }
+    }
+
+    // Data already in flight when the receiver settles a cancellation/failure still consumes an
+    // advertised credit. It is validated and discarded without returning that credit to the peer.
+    internal void DiscardInFlight(ReadOnlyMemory<byte> frame)
+    {
+        lock (gate)
+        {
+            if (disposed) throw new ObjectDisposedException(nameof(PeerTransferV2CreditReceiveQueue));
+            if (failure is not null) throw new InvalidDataException("The receive queue failed.", failure);
+            if (!completed) throw new InvalidOperationException("The receiver has not selected a terminal outcome.");
+            if (frame.IsEmpty || frame.Length > maximumFrameBytes || availableCredits == 0)
+            {
+                var error = new InvalidDataException("Invalid in-flight frame or receive credit exceeded.");
+                AbortLocked(error);
+                throw error;
+            }
+            availableCredits--;
         }
     }
 
@@ -171,7 +192,7 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
 
     private void ReleaseBudgetIfFinished()
     {
-        if (completed && outstanding.Count == 0) reservation.Dispose();
+        if (completed && outstanding.Count == 0 && (!retainBudgetUntilDispose || disposed)) reservation.Dispose();
     }
 
     private static TaskCompletionSource<bool> NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);

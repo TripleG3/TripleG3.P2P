@@ -299,6 +299,22 @@ public sealed class PeerTransferV2CreditReceiveQueueTests
     }
 
     [Fact]
+    public void Discarded_crossing_frames_consume_credit_and_keep_budget_until_retirement()
+    {
+        var budget = new PeerTransferV2ReceiveBudget(8);
+        using var queue = new PeerTransferV2CreditReceiveQueue(budget, 2, 4, retainBudgetUntilDispose: true);
+        Assert.Throws<InvalidOperationException>(() => queue.DiscardInFlight(new byte[] { 1 }));
+        queue.Complete();
+        Assert.Equal(8, budget.ReservedBytes);
+        queue.DiscardInFlight(new byte[] { 1 });
+        queue.DiscardInFlight(new byte[] { 2 });
+        Assert.Throws<InvalidDataException>(() => queue.DiscardInFlight(new byte[] { 3 }));
+        Assert.Equal(8, budget.ReservedBytes);
+        queue.Dispose();
+        Assert.Equal(0, budget.ReservedBytes);
+    }
+
+    [Fact]
     public async Task Malformed_frames_and_invalid_limits_are_rejected()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => CreateQueue(0, 1));
