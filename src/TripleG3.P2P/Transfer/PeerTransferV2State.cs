@@ -156,6 +156,26 @@ internal sealed class PeerTransferV2State
         }
     }
 
+    // Wait only after sealing with PrepareFence or ReceiveFence. Cancellation abandons this
+    // wait, not the seal or any write; the caller must still prepare and transmit the fence/ack.
+    // A successful wait is a point-in-time notification, not permission to write after close.
+    internal async Task WaitForWriteDrainAsync(PeerTransferV2Id id, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<bool> drained;
+        lock (gate)
+        {
+            Entry entry = Find(id);
+            if (!entry.Sealed) throw new InvalidOperationException("Transfer writes are not fenced.");
+            if (entry.Writes == 0) return;
+            entry.WriteDrain ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            drained = entry.WriteDrain.Task;
+        }
+
+        if (!await drained.WaitAsync(cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException("The v2 state closed before writes drained.");
+    }
+
     internal void FenceWritten(PeerTransferV2Id id)
     {
         lock (gate)
@@ -218,6 +238,7 @@ internal sealed class PeerTransferV2State
         lock (gate)
         {
             closed = true;
+            foreach (Entry entry in entries.Values) entry.WriteDrain?.TrySetResult(false);
             entries.Clear();
             local.Retired.Clear();
             remote.Retired.Clear();
@@ -258,7 +279,11 @@ internal sealed class PeerTransferV2State
     }
     private void Release(Entry entry)
     {
-        lock (gate) { entry.Writes--; }
+        lock (gate)
+        {
+            entry.Writes--;
+            if (entry.Writes == 0 && !closed) entry.WriteDrain?.TrySetResult(true);
+        }
     }
     private sealed class Direction
     {
@@ -270,6 +295,7 @@ internal sealed class PeerTransferV2State
     private sealed class Entry
     {
         internal int Writes;
+        internal TaskCompletionSource<bool>? WriteDrain;
         internal bool Used, Terminal, Sealed, FencePrepared, FenceWritten, AckPrepared, AckReceived;
     }
     private sealed class WriteLease(PeerTransferV2State owner, Entry entry) : IDisposable
