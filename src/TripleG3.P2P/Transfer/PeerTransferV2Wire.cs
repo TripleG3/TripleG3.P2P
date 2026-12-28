@@ -56,6 +56,17 @@ internal static class PeerTransferV2Wire
         return new(kind, id, payload);
     }
 
+    // The caller assigns and persists strictly increasing update sequences in wire order.
+    internal static byte[] EncodeCredit(ulong sequence, uint count)
+    {
+        if (sequence == 0) throw new ArgumentOutOfRangeException(nameof(sequence));
+        if (count == 0) throw new ArgumentOutOfRangeException(nameof(count));
+        byte[] payload = new byte[PeerTransferV2SenderCredit.CreditPayloadBytes];
+        BinaryPrimitives.WriteUInt64BigEndian(payload, sequence);
+        BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(8), count);
+        return payload;
+    }
+
     private static void ValidateLimit(int limit)
     {
         if (limit is < 1 or > HardMaximumPayloadBytes) throw new ArgumentOutOfRangeException(nameof(limit));

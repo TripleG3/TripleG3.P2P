@@ -203,6 +203,25 @@ public sealed class PeerTransferV2NegotiationTests
         await Assert.ThrowsAsync<EndOfStreamException>(async () => await PeerTransferV2Wire.ReadAsync(new MemoryStream(valid[..^1]), 32, default));
     }
 
+    [Fact]
+    public async Task Credit_frame_round_trips_over_authenticated_tls_and_replay_fails()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await TlsPair.CreateAsync(deadline.Token);
+        var id = new PeerTransferV2Id(Guid.NewGuid(), PeerTransferV2Origin.Initiator, 1);
+        var credit = new PeerTransferV2SenderCredit(id, 1);
+        using var reservation = await credit.ReserveAsync(deadline.Token);
+        reservation.Commit();
+        var frame = new PeerTransferV2Frame(PeerTransferV2FrameKind.Credit, id, PeerTransferV2Wire.EncodeCredit(1, 1));
+        await PeerTransferV2Wire.WriteAsync(pair.ServerTls, frame, 128, deadline.Token);
+        credit.ApplyCredit(await PeerTransferV2Wire.ReadAsync(pair.ClientTls, 128, deadline.Token));
+        using var second = await credit.ReserveAsync(deadline.Token);
+        second.Commit();
+        await PeerTransferV2Wire.WriteAsync(pair.ServerTls, frame, 128, deadline.Token);
+        var replay = await PeerTransferV2Wire.ReadAsync(pair.ClientTls, 128, deadline.Token);
+        Assert.Throws<InvalidDataException>(() => credit.ApplyCredit(replay));
+    }
+
     private static byte[] CreateHello(Guid session)
     {
         using MemoryStream payload = new();
