@@ -1,5 +1,11 @@
 # TripleG3.P2P
 
+## NuGet publishing
+
+The main-branch `.github\workflows\nuget-publish.yml` release builds, tests and validates the package before publishing with NuGet Trusted Publishing. The GitHub `nuget` environment must exist and `NUGET_USER` must be a repository, environment or authorized organization variable containing the nuget.org profile name for the policy (not an email or API key). Configure the NuGet policy for `TripleG3/TripleG3.P2P`, workflow `nuget-publish.yml`, environment `nuget` and the intended package scope. The workflow requests `id-token: write` and exchanges it through `NuGet/login` for a short-lived key; a successful build alone does not prove publication. Do not remove an old API-key secret until the trusted publisher has been verified.
+
+Before a first publication, verify the package locally with `dotnet pack -c Release -o ./artifacts` and inspect it; the release workflow also runs its package-consumer validation.
+
 ## Authenticated peer transfer sessions
 
 `PeerTransferSessionFactory.ConnectAuthenticatedAsync` and `AcceptAuthenticatedAsync` accept an already-established, mutually authenticated, encrypted `SslStream`. The host must validate the peer certificate against the intended device and supply an `IPeerTransferSessionAuthorizer` on **both** peers; the library does not provide identity enrollment, certificate pinning, revocation, discovery, or user consent. Authenticated peers exchange a confirmation inside TLS after both host authorizers approve; both must use the authenticated entry points. TLS supplies frame confidentiality, integrity, replay protection and fresh connection keys; authenticated sessions do not reuse the legacy grant-derived frame cipher. The TLS stream is owned by the session once arguments are validated, including on handshake failure. Rejected arguments leave ownership with the caller.

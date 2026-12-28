@@ -10,6 +10,10 @@ permissions:
 jobs:
   build-pack-publish:
     runs-on: windows-latest
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write
     env:
       SOLUTION_PATH: TripleG3.P2P.slnx
       PROJECT_PATH: src/TripleG3.P2P/TripleG3.P2P.csproj
@@ -91,15 +95,20 @@ jobs:
           name: release-package-artifacts
           path: ${{ env.ARTIFACTS_PATH }}/*
 
+      - name: Authenticate to NuGet with Trusted Publishing
+        id: nuget_login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Push to NuGet.org
         if: success() && env.NUGET_SOURCE == 'https://api.nuget.org/v3/index.json'
         shell: pwsh
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:NUGET_API_KEY)) {
-            Write-Warning 'NUGET_API_KEY secret not set; skipping push.'
-            exit 0
+            throw 'NuGet trusted publishing did not provide a token.'
           }
 
           $packages = @(Get-ChildItem -LiteralPath $env:ARTIFACTS_PATH -File -Filter '*.nupkg')
