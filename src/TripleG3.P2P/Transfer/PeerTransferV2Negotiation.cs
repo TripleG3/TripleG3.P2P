@@ -1,0 +1,192 @@
+using System.Buffers.Binary;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace TripleG3.P2P.Transfer;
+
+internal sealed record PeerTransferV2NegotiationOptions(
+    PeerTransferSessionOptions Session, int SequenceWindow, int ReceiveCredits, int ReceiveFrameBytes, long ReceiveBudgetBytes);
+
+internal sealed record PeerTransferV2Negotiated(
+    PeerTransferV2State State, int RemoteCredits, int RemoteFrameBytes, long RemoteBudgetBytes,
+    int RemoteMaximumActiveTransfers, int RemoteSequenceWindow);
+
+// Unregistered foundation. The host must validate and bind the TLS peer certificate to the intended
+// remote device; IsMutuallyAuthenticated and authorizer-supplied IDs do not prove that binding.
+// Null/session validation, missing authorizer and TLS precondition failures leave ownership with the
+// caller. Once those checks pass, this method owns the stream, even if limit validation or handshake
+// fails. A successful final write is not proof that the peer received it or stayed connected.
+internal static class PeerTransferV2Negotiation
+{
+    private const int MaximumHandshakePayload = 8192;
+    private const int MaximumTextBytes = 1024;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private sealed record Hello(Guid SessionId, string Sender, string Receiver, string Grant, PeerTransferV2Offer Offer, int Credits, int FrameBytes, long Budget);
+
+    internal static async Task<PeerTransferV2Negotiated> NegotiateAsync(
+        SslStream stream, PeerTransferV2NegotiationOptions options, bool initiator, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.Session);
+        options.Session.Validate();
+        if (options.Session.Authorizer is null) throw new ArgumentException("A host authorizer is required.", nameof(options));
+        if (!stream.IsAuthenticated || !stream.IsEncrypted || !stream.IsSigned || !stream.IsMutuallyAuthenticated ||
+            !stream.CanRead || !stream.CanWrite || stream.IsServer == initiator)
+            throw new ArgumentException("A mutually authenticated TLS stream with the correct role is required.", nameof(stream));
+        try
+        {
+            ValidateLimits(options.SequenceWindow, options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes);
+            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(options.Session.HandshakeTimeout);
+            var local = new Hello(options.Session.SessionId, options.Session.LocalDeviceId, options.Session.RemoteDeviceId,
+                options.Session.SessionGrant, new PeerTransferV2Offer(2, Guid.NewGuid(), options.Session.MaximumConcurrentTransfers, options.SequenceWindow),
+                options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes);
+            byte[] localPayload = Encode(local);
+            Hello remote;
+            byte[] initiatorPayload, acceptorPayload;
+            if (initiator)
+            {
+                initiatorPayload = localPayload;
+                await Send(stream, PeerTransferV2FrameKind.Hello, localPayload, timeout.Token).ConfigureAwait(false);
+                acceptorPayload = await Receive(stream, PeerTransferV2FrameKind.HelloReply, timeout.Token).ConfigureAwait(false);
+                remote = Decode(acceptorPayload);
+            }
+            else
+            {
+                initiatorPayload = await Receive(stream, PeerTransferV2FrameKind.Hello, timeout.Token).ConfigureAwait(false);
+                remote = Decode(initiatorPayload);
+                acceptorPayload = localPayload;
+            }
+            ValidateRemote(remote, options);
+            var authorization = await options.Session.Authorizer.AuthorizeAsync(
+                new PeerTransferSessionHello(remote.SessionId, remote.Sender, remote.Receiver, remote.Grant), timeout.Token).ConfigureAwait(false);
+            if (!authorization.Accepted) throw new UnauthorizedAccessException("Remote peer was not authorized.");
+            if (!initiator) await Send(stream, PeerTransferV2FrameKind.HelloReply, localPayload, timeout.Token).ConfigureAwait(false);
+            var state = PeerTransferV2State.Create(options.Session.SessionId,
+                initiator ? PeerTransferV2Origin.Initiator : PeerTransferV2Origin.Acceptor,
+                initiator ? local.Offer : remote.Offer, initiator ? remote.Offer : local.Offer);
+            byte[] transcript = Transcript(initiatorPayload, acceptorPayload);
+            if (initiator)
+            {
+                await Send(stream, PeerTransferV2FrameKind.Confirm, transcript, timeout.Token).ConfigureAwait(false);
+                VerifyTranscript(transcript, await Receive(stream, PeerTransferV2FrameKind.ConfirmReply, timeout.Token).ConfigureAwait(false));
+            }
+            else
+            {
+                VerifyTranscript(transcript, await Receive(stream, PeerTransferV2FrameKind.Confirm, timeout.Token).ConfigureAwait(false));
+                await Send(stream, PeerTransferV2FrameKind.ConfirmReply, transcript, timeout.Token).ConfigureAwait(false);
+            }
+            return new(state, remote.Credits, remote.FrameBytes, remote.Budget, remote.Offer.MaximumActiveTransfers, remote.Offer.SequenceWindow);
+        }
+        catch
+        {
+            try { stream.Dispose(); }
+            catch { }
+            throw;
+        }
+    }
+
+    private static void ValidateRemote(Hello remote, PeerTransferV2NegotiationOptions options)
+    {
+        if (remote.SessionId != options.Session.SessionId ||
+            !string.Equals(remote.Sender, options.Session.RemoteDeviceId, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(remote.Receiver, options.Session.LocalDeviceId, StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(remote.Grant) || remote.Offer.Version != 2 || remote.Offer.Nonce == Guid.Empty || remote.Offer.MaximumActiveTransfers is < 1 or > 1024)
+            throw new InvalidDataException("Invalid v2 peer hello.");
+        ValidateLimits(remote.Offer.SequenceWindow, remote.Credits, remote.FrameBytes, remote.Budget);
+    }
+
+    private static void ValidateLimits(int window, int credits, int frameBytes, long budget)
+    {
+        if (window is < 1 or > 1024 || credits is < 1 or > 1024 || frameBytes is < 1 or > PeerTransferV2Wire.HardMaximumPayloadBytes || budget < (long)credits * frameBytes)
+            throw new InvalidDataException("Invalid v2 receive limits.");
+    }
+
+    private static byte[] Encode(Hello hello)
+    {
+        using MemoryStream output = new();
+        using BinaryWriter writer = new(output, StrictUtf8, leaveOpen: true);
+        writer.Write(hello.SessionId.ToByteArray());
+        writer.Write(hello.Offer.Version);
+        writer.Write(hello.Offer.Nonce.ToByteArray());
+        writer.Write(hello.Offer.MaximumActiveTransfers);
+        writer.Write(hello.Offer.SequenceWindow);
+        writer.Write(hello.Credits);
+        writer.Write(hello.FrameBytes);
+        writer.Write(hello.Budget);
+        WriteText(writer, hello.Sender);
+        WriteText(writer, hello.Receiver);
+        WriteText(writer, hello.Grant);
+        return output.ToArray();
+    }
+
+    private static Hello Decode(byte[] payload)
+    {
+        try
+        {
+            using MemoryStream input = new(payload, writable: false);
+            using BinaryReader reader = new(input, StrictUtf8);
+            Guid session = ReadGuid(reader);
+            int version = reader.ReadInt32();
+            Guid nonce = ReadGuid(reader);
+            int capacity = reader.ReadInt32(), window = reader.ReadInt32(), credits = reader.ReadInt32(), frameBytes = reader.ReadInt32();
+            long budget = reader.ReadInt64();
+            string sender = ReadText(reader), receiver = ReadText(reader), grant = ReadText(reader);
+            if (input.Position != input.Length) throw new InvalidDataException("Unexpected v2 hello trailing bytes.");
+            return new(session, sender, receiver, grant, new(version, nonce, capacity, window), credits, frameBytes, budget);
+        }
+        catch (Exception error) when (error is EndOfStreamException or DecoderFallbackException or ArgumentException)
+        {
+            throw new InvalidDataException("Malformed v2 hello.", error);
+        }
+    }
+
+    private static Guid ReadGuid(BinaryReader reader)
+    {
+        byte[] bytes = reader.ReadBytes(16);
+        if (bytes.Length != 16) throw new EndOfStreamException();
+        return new Guid(bytes);
+    }
+    private static void WriteText(BinaryWriter writer, string value)
+    {
+        byte[] bytes = StrictUtf8.GetBytes(value);
+        if (bytes.Length is < 1 or > MaximumTextBytes) throw new InvalidDataException("Invalid v2 hello text length.");
+        writer.Write((ushort)bytes.Length);
+        writer.Write(bytes);
+    }
+    private static string ReadText(BinaryReader reader)
+    {
+        int length = reader.ReadUInt16();
+        if (length is < 1 or > MaximumTextBytes) throw new InvalidDataException("Invalid v2 hello text length.");
+        byte[] bytes = reader.ReadBytes(length);
+        if (bytes.Length != length) throw new EndOfStreamException();
+        return StrictUtf8.GetString(bytes);
+    }
+    private static byte[] Transcript(byte[] initiator, byte[] acceptor)
+    {
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData("TripleG3.P2P.v2.handshake"u8);
+        Span<byte> size = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(size, initiator.Length);
+        hash.AppendData(size);
+        hash.AppendData(initiator);
+        BinaryPrimitives.WriteInt32BigEndian(size, acceptor.Length);
+        hash.AppendData(size);
+        hash.AppendData(acceptor);
+        return hash.GetHashAndReset();
+    }
+    private static void VerifyTranscript(byte[] expected, byte[] received)
+    {
+        if (!CryptographicOperations.FixedTimeEquals(expected, received)) throw new InvalidDataException("V2 handshake confirmation mismatch.");
+    }
+    private static async Task Send(Stream stream, PeerTransferV2FrameKind kind, byte[] payload, CancellationToken token) =>
+        await PeerTransferV2Wire.WriteAsync(stream, new(kind, default, payload), MaximumHandshakePayload, token).ConfigureAwait(false);
+    private static async Task<byte[]> Receive(Stream stream, PeerTransferV2FrameKind expected, CancellationToken token)
+    {
+        PeerTransferV2Frame frame = await PeerTransferV2Wire.ReadAsync(stream, MaximumHandshakePayload, token).ConfigureAwait(false);
+        if (frame.Kind != expected) throw new InvalidDataException("Unexpected v2 handshake message.");
+        return frame.Payload.ToArray();
+    }
+}
