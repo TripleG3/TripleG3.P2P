@@ -9,8 +9,8 @@ public class PliKeyFrameTests
     private sealed class FakeEncoder : IVideoEncoder
     {
         public event Action<EncodedAccessUnit>? AccessUnitReady { add {} remove {} }
-        public bool KeyRequested;
-        public void RequestKeyFrame() { KeyRequested = true; }
+        public TaskCompletionSource KeyRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void RequestKeyFrame() => KeyRequested.TrySetResult();
     }
 
     [Fact]
@@ -27,10 +27,7 @@ public class PliKeyFrameTests
         // Simulate offer/answer so channel established
         var cfg = new VideoSessionConfig(640,360,500_000,30);
         await mgrA.CreateOfferAsync(cfg);
-        await Task.Delay(50);
-        // A requests keyframe (sends PLI) -> B should invoke encoder.RequestKeyFrame
-        mgrA.RequestKeyFrame();
-        await Task.Delay(50);
-        Assert.True(encB.KeyRequested);
+        await mgrA.RequestKeyFrameAsync();
+        await encB.KeyRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 }

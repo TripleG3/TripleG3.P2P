@@ -101,7 +101,17 @@ public class VideoIntegrationTests
     {
     await using var chOffer = new TripleG3.P2P.Video.InMemoryControlChannel();
     await using var chAnswer = new TripleG3.P2P.Video.InMemoryControlChannel();
-        chOffer.MessageReceived += m => chAnswer.SendReliableAsync(m);
+        using var deliveryStarted = new ManualResetEventSlim();
+        using var releaseDelivery = new ManualResetEventSlim();
+        chOffer.MessageReceived += m =>
+        {
+            if (m.Contains("\"pli\"", StringComparison.Ordinal))
+            {
+                deliveryStarted.Set();
+                if (!releaseDelivery.Wait(TimeSpan.FromSeconds(5))) return;
+            }
+            _ = chAnswer.SendReliableAsync(m);
+        };
         chAnswer.MessageReceived += m => chOffer.SendReliableAsync(m);
         var offerMgr = new TripleG3.P2P.Video.Negotiation.NegotiationManager(chOffer);
         var answerMgr = new TripleG3.P2P.Video.Negotiation.NegotiationManager(chAnswer);
@@ -109,17 +119,24 @@ public class VideoIntegrationTests
         var fakeEnc = new TestEncoder();
         answerMgr.AttachEncoder(fakeEnc);
 
-    await offerMgr.CreateOfferAsync(new TripleG3.P2P.Video.VideoSessionConfig(640, 360, 400_000, 30));
-        // allow messages
-        await Task.Delay(50);
-        await offerMgr.RequestKeyFrameAsync();
-        await Task.Delay(50);
-        Assert.True(fakeEnc.KeyRequested);
+        await offerMgr.CreateOfferAsync(new TripleG3.P2P.Video.VideoSessionConfig(640, 360, 400_000, 30));
+        try
+        {
+            await offerMgr.RequestKeyFrameAsync();
+            Assert.True(deliveryStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(fakeEnc.KeyRequested.Task.IsCompleted);
+        }
+        finally
+        {
+            releaseDelivery.Set();
+        }
+        await fakeEnc.KeyRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     private sealed class TestEncoder : TripleG3.P2P.Video.IVideoEncoder
     {
-        public bool KeyRequested; public event Action<TripleG3.P2P.Video.EncodedAccessUnit>? AccessUnitReady { add { } remove { } }
-        public void RequestKeyFrame() => KeyRequested = true;
+        public TaskCompletionSource KeyRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public event Action<TripleG3.P2P.Video.EncodedAccessUnit>? AccessUnitReady { add { } remove { } }
+        public void RequestKeyFrame() => KeyRequested.TrySetResult();
     }
 }
