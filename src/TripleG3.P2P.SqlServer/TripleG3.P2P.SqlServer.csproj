@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <WarningsAsErrors>Nullable</WarningsAsErrors>
+    <PackageId>TripleG3.P2P.SqlServer</PackageId>
+    <Version>1.2.0</Version>
+    <Authors>Michael Puckett, II</Authors>
+    <Description>Optional SQL Server lease authority and transaction fencing for TripleG3.P2P.</Description>
+    <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/TripleG3/TripleG3.P2P</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>USAGE.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="TripleG3.P2P.SqlServer.Tests" />
+    <ProjectReference Include="..\TripleG3.P2P\TripleG3.P2P.csproj" />
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
+    <None Include="LeaseSchema.sql" Pack="true" PackagePath="contentFiles\any\any" />
+    <None Include="USAGE.md" Pack="true" PackagePath="" />
+  </ItemGroup>
+</Project>

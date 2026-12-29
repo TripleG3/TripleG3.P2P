@@ -23,6 +23,7 @@ jobs:
       PROJECT_PATH: src/TripleG3.P2P/TripleG3.P2P.csproj
       UNIT_TEST_PROJECT: tests/TripleG3.P2P.UnitTests/TripleG3.P2P.UnitTests.csproj
       INTEGRATION_TEST_PROJECT: tests/TripleG3.P2P.IntegrationTests/TripleG3.P2P.IntegrationTests.csproj
+      SQL_TEST_PROJECT: tests/TripleG3.P2P.SqlServer.Tests/TripleG3.P2P.SqlServer.Tests.csproj
       ARTIFACTS_PATH: artifacts
       TEST_RESULTS_PATH: TestResults
       NUGET_SOURCE: https://api.nuget.org/v3/index.json
@@ -40,7 +41,11 @@ jobs:
 
       - name: Restore
         shell: pwsh
-        run: dotnet restore $env:SOLUTION_PATH
+        run: |
+          dotnet restore $env:SOLUTION_PATH
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet restore $env:SQL_TEST_PROJECT
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Compute Version (no file modification)
         id: version
@@ -68,6 +73,10 @@ jobs:
         shell: pwsh
         run: dotnet build $env:SOLUTION_PATH -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:GeneratePackageOnBuild=false -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }}
 
+      - name: Build SQL authority tests (Release)
+        shell: pwsh
+        run: dotnet build $env:SQL_TEST_PROJECT -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:GeneratePackageOnBuild=false -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }}
+
       - name: Unit test (Release)
         shell: pwsh
         run: dotnet test $env:UNIT_TEST_PROJECT -c Release --no-build --no-restore --logger "trx;LogFilePrefix=unit-release" --results-directory $env:TEST_RESULTS_PATH
@@ -75,6 +84,16 @@ jobs:
       - name: Integration test (Release)
         shell: pwsh
         run: dotnet test $env:INTEGRATION_TEST_PROJECT -c Release --no-build --no-restore --logger "trx;LogFilePrefix=integration-release" --results-directory $env:TEST_RESULTS_PATH --blame-hang --blame-crash -- xunit.parallelizeTestCollections=false
+
+      - name: Start LocalDB
+        shell: pwsh
+        run: |
+          SqlLocalDB start MSSQLLocalDB
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: SQL authority test (Release)
+        shell: pwsh
+        run: dotnet test $env:SQL_TEST_PROJECT -c Release --no-build --no-restore --logger "trx;LogFilePrefix=sql-release" --results-directory $env:TEST_RESULTS_PATH
 
       - name: Prepare package artifacts
         shell: pwsh
@@ -89,9 +108,17 @@ jobs:
         shell: pwsh
         run: dotnet pack $env:PROJECT_PATH -c Release --no-build --no-restore -p:IncludeSymbols=true -p:SymbolPackageFormat=snupkg -p:ContinuousIntegrationBuild=true -p:GeneratePackageOnBuild=false -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }} -o $env:ARTIFACTS_PATH
 
+      - name: Pack SQL authority provider
+        shell: pwsh
+        run: dotnet pack src/TripleG3.P2P.SqlServer/TripleG3.P2P.SqlServer.csproj -c Release --no-build --no-restore -p:ContinuousIntegrationBuild=true -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }} -o $env:ARTIFACTS_PATH
+
       - name: Validate package
         shell: pwsh
         run: ./eng/Validate-ReleasePackage.ps1 -PackageDirectory $env:ARTIFACTS_PATH -ExpectedVersion '${{ steps.version.outputs.version }}'
+
+      - name: Validate SQL authority package
+        shell: pwsh
+        run: ./eng/Validate-SqlServerPackage.ps1 -PackageDirectory $env:ARTIFACTS_PATH -ExpectedVersion '${{ steps.version.outputs.version }}'
 
       - name: Upload test results
         if: always()
@@ -123,10 +150,11 @@ jobs:
             throw 'NuGet trusted publishing did not provide a token.'
           }
 
-          $packages = @(Get-ChildItem -LiteralPath $env:ARTIFACTS_PATH -File -Filter '*.nupkg')
-          if ($packages.Count -ne 1) {
-            throw "Expected exactly one package to publish, found $($packages.Count)."
-          }
+          $packages = @(
+            Get-Item -LiteralPath (Join-Path $env:ARTIFACTS_PATH 'TripleG3.P2P.${{ steps.version.outputs.version }}.nupkg')
+            Get-Item -LiteralPath (Join-Path $env:ARTIFACTS_PATH 'TripleG3.P2P.SqlServer.${{ steps.version.outputs.version }}.nupkg')
+          )
+          if ($packages.Count -ne 2) { throw 'Expected both core and SQL provider packages.' }
 
           foreach ($package in $packages) {
             dotnet nuget push $package.FullName --api-key $env:NUGET_API_KEY --source $env:NUGET_SOURCE --skip-duplicate

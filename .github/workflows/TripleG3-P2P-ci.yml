@@ -30,6 +30,20 @@ jobs:
       - name: Unit Test (Release)
         run: dotnet test $env:UNIT_TEST_PROJECT -c Release --no-build --no-restore --logger "trx;LogFilePrefix=unit" --results-directory TestResults
 
+      - name: Restore SQL authority tests
+        run: dotnet restore tests/TripleG3.P2P.SqlServer.Tests/TripleG3.P2P.SqlServer.Tests.csproj
+
+      - name: Build SQL authority tests (Release)
+        run: dotnet build tests/TripleG3.P2P.SqlServer.Tests/TripleG3.P2P.SqlServer.Tests.csproj -c Release -warnaserror --no-restore
+
+      - name: Start LocalDB
+        run: |
+          SqlLocalDB start MSSQLLocalDB
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: SQL authority test (Release)
+        run: dotnet test tests/TripleG3.P2P.SqlServer.Tests/TripleG3.P2P.SqlServer.Tests.csproj -c Release --no-build --no-restore --logger "trx;LogFilePrefix=sql" --results-directory TestResults
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
