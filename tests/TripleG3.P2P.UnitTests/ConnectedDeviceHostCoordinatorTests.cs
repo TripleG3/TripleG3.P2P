@@ -67,10 +67,16 @@ public sealed class ConnectedDeviceHostCoordinatorTests
     [InlineData(true)]
     public async Task Failed_or_uncertain_renewal_stops_host(bool throws)
     {
-        var authority = new Authority { Renew = _ => throws ? throw new InvalidOperationException("uncertain") : false };
+        using var entered = new ManualResetEventSlim();
+        var authority = new Authority { Renew = _ =>
+        {
+            if (!entered.Wait(TimeSpan.FromSeconds(3))) throw new TimeoutException("Host startup did not begin.");
+            return throws ? throw new InvalidOperationException("uncertain") : false;
+        }};
         var exited = false;
         var runtime = new Runtime { Host = async (_, token) =>
         {
+            entered.Set();
             try { await Task.Delay(Timeout.Infinite, token); }
             finally { exited = true; }
         }};
