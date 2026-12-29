@@ -1,0 +1,39 @@
+using Android.App;
+using Android.OS;
+using Android.Widget;
+using Android.Util;
+
+namespace TripleG3.P2P.AndroidFixture;
+
+[Activity(Name = "com.tripleg3.p2p.synthetic.MainActivity", Label = "P2P Synthetic Fixture", MainLauncher = true, Exported = true)]
+public sealed class MainActivity : Activity
+{
+    private TextView? label;
+    protected override void OnCreate(Bundle? state)
+    {
+        base.OnCreate(state);
+        label = new TextView(this) { Text = "Synthetic P2P test running. No accounts or personal data." };
+        SetContentView(label);
+        _ = RunAsync();
+    }
+
+    private async Task RunAsync()
+    {
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            string resultPath = Path.Combine(FilesDir!.AbsolutePath, "result.txt");
+            await File.WriteAllTextAsync(resultPath, "RUNNING-2");
+            await Fixture.RunAsync(FilesDir!.AbsolutePath, deadline.Token);
+            await File.WriteAllTextAsync(resultPath, "PASS-2");
+            Log.Info("P2PSynthetic", "RESULT PASS-2");
+            RunOnUiThread(() => { if (label is not null) label.Text = "Synthetic P2P test PASS-2"; });
+        }
+        catch (Exception error)
+        {
+            await File.WriteAllTextAsync(Path.Combine(FilesDir!.AbsolutePath, "result.txt"), "FAIL " + error.GetType().Name);
+            Log.Error("P2PSynthetic", $"RESULT FAIL {error.GetType().Name}: {error.Message}");
+            RunOnUiThread(() => { if (label is not null) label.Text = "Synthetic P2P test FAILED"; });
+        }
+    }
+}

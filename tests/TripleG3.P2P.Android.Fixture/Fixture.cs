@@ -1,0 +1,107 @@
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using TripleG3.P2P.Hubs;
+using TripleG3.P2P.Transfer;
+
+namespace TripleG3.P2P.AndroidFixture;
+
+internal static class Fixture
+{
+    private sealed record Message(int Amount);
+    private sealed record State(int Total);
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+    private static readonly JsonTypeInfo<Message> MessageJson = (JsonTypeInfo<Message>)Json.GetTypeInfo(typeof(Message));
+    private static readonly JsonTypeInfo<State> StateJson = (JsonTypeInfo<State>)Json.GetTypeInfo(typeof(State));
+
+    internal static async Task RunAsync(string root, CancellationToken token)
+    {
+        Guid hub = Guid.NewGuid(), sender = Guid.NewGuid(), recipient = Guid.NewGuid(), connection = Guid.NewGuid();
+        var link = new ReliablePeerLink(hub, 1, sender, recipient, connection);
+        using var fence = new LocalFence();
+        string path = Path.Combine(root, "recipient-" + Guid.NewGuid().ToString("N") + ".json");
+        var payload = new Message(7);
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(payload, MessageJson);
+        var key = new ReliableDeliveryKey(hub, 1, sender, recipient, Guid.NewGuid(), "synthetic.v1", Convert.ToHexString(SHA256.HashData(bytes)));
+        await using (var store = await LocalReliablePeerRecipient<Message, State, string>.CreateNewAsync(path, fence, "synthetic.v1", MessageJson, StateJson, static (s, m) => new(s.Total + m.Amount), hub, recipient, new(0), token))
+        {
+            var receipt = await store.ExecuteDestinationAsync(link, key, false, async ct => await store.ApplyAsync(key, payload, ct), token);
+            Require(receipt?.Key == key, "local receipt");
+            Require((await store.ReadStateAsync(link, key, token)).Total == 7, "local state");
+        }
+        await using (var reopened = await LocalReliablePeerRecipient<Message, State, string>.OpenAsync(path, fence, "synthetic.v1", MessageJson, StateJson, static (s, m) => new(s.Total + m.Amount), token))
+        {
+            var receipt = await reopened.ExecuteDestinationAsync(link, key, true, ct => reopened.QueryAsync(key, ct), token);
+            Require(receipt?.Key == key, "receipt reopen");
+            Require((await reopened.ReadStateAsync(link, key, token)).Total == 7, "state reopen");
+        }
+        await RunTransportAsync(token);
+        await RunTransportAsync(token);
+    }
+
+    private static async Task RunTransportAsync(CancellationToken token)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=p2p-synthetic", key, HashAlgorithmName.SHA256);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, token);
+        using var server = await listener.AcceptTcpClientAsync(token);
+        using var a = new SslStream(client.GetStream(), false, (_, remote, _, _) => remote is not null && remote.GetRawCertData().AsSpan().SequenceEqual(certificate.RawData));
+        using var b = new SslStream(server.GetStream(), false, (_, remote, _, _) => remote is not null && remote.GetRawCertData().AsSpan().SequenceEqual(certificate.RawData));
+        await Task.WhenAll(a.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "p2p-synthetic", ClientCertificates = [certificate] }, token),
+            b.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = certificate, ClientCertificateRequired = true }, token));
+        Require(a.IsMutuallyAuthenticated && b.IsMutuallyAuthenticated, "mutual TLS");
+        Guid id = Guid.NewGuid();
+        PeerTransferSessionOptions Options(string local, string remote) => new(id, local, remote, "synthetic") { Authorizer = new Allow() };
+        ValueTask<bool> Pin(PeerTransferSessionHello _, ReadOnlyMemory<byte> der, CancellationToken ct) => ValueTask.FromResult(der.Span.SequenceEqual(certificate.RawData));
+        var left = ExperimentalPeerControlSession.ConnectAsync(a, Options("left", "right"), Pin, cancellationToken: token);
+        var right = ExperimentalPeerControlSession.AcceptAsync(b, Options("right", "left"), Pin, cancellationToken: token);
+        await Task.WhenAll(left, right);
+        await using var first = await left;
+        await using var second = await right;
+        var registration = ExperimentalPeerMessageRegistration.Create(1, MessageJson);
+        var outbound = new ExperimentalPeerTypedMessaging(first, [registration]);
+        var inbound = new ExperimentalPeerTypedMessaging(second, [registration]);
+        await outbound.SendAsync(new Message(12), token);
+        Require((await inbound.ReadAsync(token)).Value is Message { Amount: 12 }, "typed direct message");
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        try
+        {
+            await inbound.ReadAsync(cancelled.Token);
+            throw new InvalidOperationException("Synthetic check failed: cancelled read succeeded");
+        }
+        catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { }
+    }
+
+    private static void Require(bool condition, string step)
+    {
+        if (!condition) throw new InvalidOperationException("Synthetic check failed: " + step);
+    }
+
+    private sealed class Allow : IPeerTransferSessionAuthorizer
+    {
+        public ValueTask<PeerTransferSessionAuthorization> AuthorizeAsync(PeerTransferSessionHello hello, CancellationToken token) => ValueTask.FromResult(PeerTransferSessionAuthorization.Allow());
+    }
+    private sealed class LocalFence : ILocalReliableDestinationFence, IDisposable
+    {
+        private readonly SemaphoreSlim gate = new(1, 1);
+        public async ValueTask<IAsyncDisposable> AcquireAsync(ReliablePeerLink link, ReliableDeliveryKey key, bool queryOnly, CancellationToken cancellationToken)
+        {
+            await gate.WaitAsync(cancellationToken);
+            return new Releaser(gate);
+        }
+        public void Dispose() => gate.Dispose();
+        private sealed class Releaser(SemaphoreSlim gate) : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() { gate.Release(); return ValueTask.CompletedTask; }
+        }
+    }
+}
