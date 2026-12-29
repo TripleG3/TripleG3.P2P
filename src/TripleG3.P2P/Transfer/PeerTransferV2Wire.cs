@@ -10,7 +10,7 @@ internal enum PeerTransferV2FrameKind : byte
     Hello = 1, HelloReply = 2, Confirm = 3, ConfirmReply = 4,
     Open = 5, OpenAccepted = 6, OpenRejected = 7, Data = 8, Credit = 9,
     SenderCompleted = 10, TransferCompleted = 11, Cancel = 12, Failed = 13,
-    Fence = 14, FenceAcknowledgement = 15
+    Fence = 14, FenceAcknowledgement = 15, SessionControl = 16
 }
 
 internal readonly record struct PeerTransferV2Frame(PeerTransferV2FrameKind Kind, PeerTransferV2Id Id, ReadOnlyMemory<byte> Payload);

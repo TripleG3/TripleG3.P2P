@@ -16,6 +16,9 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     private readonly PeerTransferV2ReceiveBudget budget;
     private readonly PeerTransferV2OutboundDispatcher outbound;
     private readonly Channel<Transfer> incoming = Channel.CreateBounded<Transfer>(1);
+    private readonly Channel<ControlMessage> controls = Channel.CreateBounded<ControlMessage>(8);
+    private readonly PeerTransferV2Origin localOrigin;
+    private ulong sentControlSequence, receivedControlSequence;
     private readonly CancellationTokenSource shutdown = new();
     private readonly Task reader;
     private readonly Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound;
@@ -25,9 +28,10 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     private Task? disposal;
     private Task shutdownCompletion = Task.CompletedTask;
 
-    private PeerTransferV2SessionCore(SslStream stream, PeerTransferV2Negotiated negotiated, PeerTransferV2NegotiationOptions options, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound)
+    private PeerTransferV2SessionCore(SslStream stream, PeerTransferV2Negotiated negotiated, PeerTransferV2NegotiationOptions options, bool initiator, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound)
     {
         this.stream = stream; this.negotiated = negotiated; this.options = options; this.approveInbound = approveInbound;
+        localOrigin = initiator ? PeerTransferV2Origin.Initiator : PeerTransferV2Origin.Acceptor;
         budget = new(options.ReceiveBudgetBytes);
         outbound = new(stream, 32, 1024 * 1024, Math.Max(8192, negotiated.RemoteFrameBytes));
         reader = ReadLoop();
@@ -41,7 +45,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         if (options.Session.MaximumConcurrentTransfers != 1) throw new ArgumentException("Prototype requires capacity one.", nameof(options));
         if (options.CertificateAuthorizer is null) throw new ArgumentException("Certificate-bound authorization is required.", nameof(options));
         var result = await PeerTransferV2Negotiation.NegotiateAsync(stream, options, initiator, token).ConfigureAwait(false);
-        try { return new(stream, result, options, approveInbound); }
+        try { return new(stream, result, options, initiator, approveInbound); }
         catch { stream.Dispose(); throw; }
     }
 
@@ -80,6 +84,33 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         }
     }
 
+    // Session controls are transport-neutral opaque application messages. Capacity is fixed;
+    // overflow fails the connection rather than blocking the single frame reader.
+    internal async Task SendControlAsync(ReadOnlyMemory<byte> payload, CancellationToken token)
+    {
+        if (payload.IsEmpty || payload.Length > 4096) throw new ArgumentException("Control payload must contain 1-4096 bytes.", nameof(payload));
+        token.ThrowIfCancellationRequested();
+        Task written;
+        lock (gate)
+        {
+            EnsureOpen();
+            if (sentControlSequence == ulong.MaxValue) { StopLocked(); throw new InvalidOperationException("Control sequence exhausted."); }
+            var id = new PeerTransferV2Id(negotiated.State.Epoch, localOrigin, ++sentControlSequence);
+            written = SendLocked(new(PeerTransferV2FrameKind.SessionControl, id, payload));
+        }
+        await written.ConfigureAwait(false);
+    }
+
+    internal async ValueTask<ControlMessage> ReadControlAsync(CancellationToken token) =>
+        await controls.Reader.ReadAsync(token).ConfigureAwait(false);
+
+    internal sealed class ControlMessage
+    {
+        private readonly byte[] payload;
+        internal ControlMessage(byte[] payload) => this.payload = payload;
+        internal ReadOnlyMemory<byte> Payload => payload.ToArray();
+    }
+
     private async Task ReadLoop()
     {
         await Task.Yield();
@@ -96,6 +127,16 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
 
     private void DispatchLocked(PeerTransferV2Frame frame)
     {
+        if (frame.Kind == PeerTransferV2FrameKind.SessionControl)
+        {
+            PeerTransferV2Origin remoteOrigin = localOrigin == PeerTransferV2Origin.Initiator ? PeerTransferV2Origin.Acceptor : PeerTransferV2Origin.Initiator;
+            if (frame.Id.Epoch != negotiated.State.Epoch || frame.Id.Origin != remoteOrigin || receivedControlSequence == ulong.MaxValue ||
+                frame.Id.Sequence != receivedControlSequence + 1 || frame.Payload.IsEmpty || frame.Payload.Length > 4096)
+                throw new InvalidDataException("Invalid session control frame.");
+            if (!controls.Writer.TryWrite(new ControlMessage(frame.Payload.ToArray()))) throw new InvalidDataException("Session control queue overflow.");
+            receivedControlSequence++;
+            return;
+        }
         if (frame.Kind == PeerTransferV2FrameKind.Open)
         {
             if (frame.Payload.IsEmpty || frame.Payload.Length > 4096) throw new InvalidDataException("Invalid transfer metadata.");
@@ -249,7 +290,9 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     {
         if (closed) return;
         closed = true; negotiated.State.Close(); incoming.Writer.TryComplete(new IOException("Session closed."));
+        controls.Writer.TryComplete(new IOException("Session closed."));
         while (incoming.Reader.TryRead(out _)) { }
+        while (controls.Reader.TryRead(out _)) { }
         if (active is { } t)
         {
             t.credit?.Close(); t.receive?.Dispose();

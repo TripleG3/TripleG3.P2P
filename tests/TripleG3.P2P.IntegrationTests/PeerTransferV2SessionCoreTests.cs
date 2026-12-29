@@ -11,6 +11,77 @@ namespace TripleG3.P2P.IntegrationTests;
 public sealed class PeerTransferV2SessionCoreTests
 {
     [Fact]
+    public async Task Session_controls_flow_while_transfer_is_credit_stalled()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
+        var receiver = await pair.B.AcceptAsync(deadline.Token);
+        await sender.SendAsync(new byte[] { 3 }, deadline.Token);
+        using var lease = (await receiver.ReadAsync(deadline.Token))!;
+        Task stalled = sender.SendAsync(new byte[] { 4 }, deadline.Token);
+        Assert.False(stalled.IsCompleted);
+        await pair.A.SendControlAsync(new byte[] { 10 }, deadline.Token);
+        await pair.B.SendControlAsync(new byte[] { 20 }, deadline.Token);
+        Assert.Equal(new byte[] { 10 }, (await pair.B.ReadControlAsync(deadline.Token)).Payload.ToArray());
+        Assert.Equal(new byte[] { 20 }, (await pair.A.ReadControlAsync(deadline.Token)).Payload.ToArray());
+        lease.Dispose(); receiver.ReturnCredit();
+        await stalled.WaitAsync(deadline.Token);
+        sender.Cancel();
+        await sender.WaitRetiredAsync(deadline.Token);
+        await receiver.WaitRetiredAsync(deadline.Token);
+    }
+
+    [Fact]
+    public async Task Controls_preserve_order_copy_payload_and_wake_on_disposal()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        for (int i = 0; i < 8; i++) await pair.A.SendControlAsync(new byte[] { (byte)i }, deadline.Token);
+        for (int i = 0; i < 8; i++)
+        {
+            var message = await pair.B.ReadControlAsync(deadline.Token);
+            byte[] copy = message.Payload.ToArray();
+            Assert.Equal((byte)i, copy[0]);
+            copy[0] = 255;
+            Assert.Equal((byte)i, message.Payload.Span[0]);
+        }
+        using CancellationTokenSource cancelled = new();
+        Task<PeerTransferV2SessionCore.ControlMessage> cancelledRead = pair.B.ReadControlAsync(cancelled.Token).AsTask();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledRead);
+        Task<PeerTransferV2SessionCore.ControlMessage> pending = pair.B.ReadControlAsync(deadline.Token).AsTask();
+        await pair.B.DisposeAsync();
+        Assert.NotNull(await Record.ExceptionAsync(() => pending.WaitAsync(deadline.Token)));
+    }
+
+    [Fact]
+    public async Task Control_queue_overflow_closes_connection_without_blocking_reader()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
+        var receiver = await pair.B.AcceptAsync(deadline.Token);
+        for (int i = 0; i < 9; i++) await pair.A.SendControlAsync(new byte[] { (byte)i }, deadline.Token);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => receiver.WaitRetiredAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => sender.WaitRetiredAsync(deadline.Token)));
+    }
+
+    [Fact]
+    public async Task Replayed_session_control_fails_closed()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
+        var receiver = await pair.B.AcceptAsync(deadline.Token);
+        await pair.A.SendControlAsync(new byte[] { 5 }, deadline.Token);
+        Assert.Equal(new byte[] { 5 }, (await pair.B.ReadControlAsync(deadline.Token)).Payload.ToArray());
+        var replayId = new PeerTransferV2Id(sender.Id.Epoch, sender.Id.Origin, 1);
+        await pair.SendRawAAsync(new(PeerTransferV2FrameKind.SessionControl, replayId, new byte[] { 5 }), deadline.Token);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => receiver.WaitRetiredAsync(deadline.Token)));
+    }
+
+    [Fact]
     public async Task Open_waits_for_explicit_approval_and_metadata_is_copied()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
