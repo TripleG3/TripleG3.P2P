@@ -124,7 +124,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
                 if (disposition == PeerTransferV2FrameDisposition.DiscardData) transfer.receive!.DiscardInFlight(frame.Payload); else transfer.receive!.Enqueue(frame.Payload);
                 break;
             case PeerTransferV2FrameKind.Credit: transfer.credit!.ApplyCredit(frame); break;
-            case PeerTransferV2FrameKind.SenderCompleted: transfer.receive!.Complete(); transfer.senderDone.TrySetResult(true); break;
+            case PeerTransferV2FrameKind.SenderCompleted: transfer.receive!.CompleteInput(); transfer.senderDone.TrySetResult(true); break;
             case PeerTransferV2FrameKind.Cancel:
             case PeerTransferV2FrameKind.Failed:
                 if (!transfer.sender && transfer.sequence.Outcome == PeerTransferV2TerminalOutcome.None) OutcomeLocked(transfer, frame.Kind);
@@ -151,6 +151,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     }
     private void FenceLocked(Transfer t)
     {
+        t.sendStopped = true;
         negotiated.State.MarkTerminal(t.Id);
         if (!negotiated.State.PrepareFence(t.Id)) throw new InvalidOperationException("Unexpected undrained write.");
         t.sequence.Apply(PeerTransferV2FrameKind.Fence, true);
@@ -256,7 +257,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         internal readonly TaskCompletionSource<bool> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource<bool> senderDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource<PeerTransferV2TerminalOutcome> retired = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal bool fenceWritten, ackReceived, ackFinalized;
+        internal bool fenceWritten, ackReceived, ackFinalized, sendStopped;
         internal Task? ackWrite;
         private ulong creditSequence;
         internal Transfer(PeerTransferV2SessionCore owner, PeerTransferV2Id id, bool sender)
@@ -273,6 +274,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
             lock (owner.gate)
             {
                 owner.EnsureCurrent(this);
+                if (sendStopped) throw new InvalidOperationException("The sender has stopped sending data.");
                 try
                 {
                     sequence.Apply(PeerTransferV2FrameKind.Data, true); permit.Commit();
@@ -304,7 +306,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
             lock (owner.gate)
             {
                 owner.EnsureCurrent(this);
-                try { sequence.Apply(PeerTransferV2FrameKind.SenderCompleted, true); owner.SendLocked(new(PeerTransferV2FrameKind.SenderCompleted, Id, ReadOnlyMemory<byte>.Empty)); }
+                try { sequence.Apply(PeerTransferV2FrameKind.SenderCompleted, true); sendStopped = true; owner.SendLocked(new(PeerTransferV2FrameKind.SenderCompleted, Id, ReadOnlyMemory<byte>.Empty)); }
                 catch { owner.StopLocked(); throw; }
             }
         }
@@ -321,7 +323,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
                 try
                 {
                     if (!sender) owner.OutcomeLocked(this, PeerTransferV2FrameKind.Cancel);
-                    else { sequence.Apply(PeerTransferV2FrameKind.Cancel, true); owner.SendLocked(new(PeerTransferV2FrameKind.Cancel, Id, ReadOnlyMemory<byte>.Empty)); }
+                    else { sequence.Apply(PeerTransferV2FrameKind.Cancel, true); sendStopped = true; owner.SendLocked(new(PeerTransferV2FrameKind.Cancel, Id, ReadOnlyMemory<byte>.Empty)); }
                 }
                 catch { owner.StopLocked(); throw; }
             }

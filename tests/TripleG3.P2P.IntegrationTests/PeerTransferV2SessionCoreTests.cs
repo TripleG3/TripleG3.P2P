@@ -152,6 +152,120 @@ public sealed class PeerTransferV2SessionCoreTests
     }
 
     [Fact]
+    public async Task Completed_sender_still_allows_credit_return_and_end_of_input()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(deadline.Token);
+        var receiver = await pair.B.AcceptAsync(deadline.Token);
+        await sender.SendAsync(new byte[] { 3 }, deadline.Token);
+        sender.SenderComplete();
+        await receiver.WaitSenderDoneAsync(deadline.Token);
+        using var lease = (await receiver.ReadAsync(deadline.Token))!;
+        lease.Dispose();
+        receiver.ReturnCredit();
+        Assert.Null(await receiver.ReadAsync(deadline.Token));
+        receiver.Complete();
+        Assert.Equal(PeerTransferV2TerminalOutcome.Completed, await sender.WaitRetiredAsync(deadline.Token));
+        await receiver.WaitRetiredAsync(deadline.Token);
+    }
+
+    [Fact]
+    public async Task Retained_consumer_lease_prevents_unbounded_reuse_of_budget()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(deadline.Token);
+        var receiver = await pair.B.AcceptAsync(deadline.Token);
+        await sender.SendAsync(new byte[] { 7 }, deadline.Token);
+        var retained = (await receiver.ReadAsync(deadline.Token))!;
+        sender.SenderComplete();
+        await receiver.WaitSenderDoneAsync(deadline.Token);
+        receiver.Complete();
+        await sender.WaitRetiredAsync(deadline.Token);
+        await receiver.WaitRetiredAsync(deadline.Token);
+        Assert.Equal((byte)7, retained.Memory.Span[0]);
+        var second = pair.A.OpenAsync(deadline.Token);
+        Assert.NotNull(await Record.ExceptionAsync(() => second.WaitAsync(deadline.Token)));
+        retained.Dispose();
+    }
+
+    [Fact]
+    public async Task Late_replayed_frame_closes_session()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(deadline.Token);
+        var receiver = await pair.B.AcceptAsync(deadline.Token);
+        sender.Cancel();
+        await sender.WaitRetiredAsync(deadline.Token);
+        await receiver.WaitRetiredAsync(deadline.Token);
+        Task<PeerTransferV2SessionCore.Transfer> pending = pair.B.AcceptAsync(deadline.Token).AsTask();
+        await pair.SendRawAAsync(new(PeerTransferV2FrameKind.Open, sender.Id, ReadOnlyMemory<byte>.Empty), deadline.Token);
+        Assert.NotNull(await Record.ExceptionAsync(() => pending.WaitAsync(deadline.Token)));
+    }
+
+    [Fact]
+    public async Task Disconnect_mid_header_wakes_pending_receiver()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        Task<PeerTransferV2SessionCore.Transfer> pending = pair.B.AcceptAsync(deadline.Token).AsTask();
+        await pair.SendPartialAndDisconnectAsync(deadline.Token);
+        Assert.NotNull(await Record.ExceptionAsync(() => pending.WaitAsync(deadline.Token)));
+    }
+
+    [Fact]
+    public async Task Cancelled_accept_wait_and_concurrent_disposal_complete_promptly()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        using CancellationTokenSource cancel = new();
+        Task<PeerTransferV2SessionCore.Transfer> cancelled = pair.B.AcceptAsync(cancel.Token).AsTask();
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        Task<PeerTransferV2SessionCore.Transfer> waiting = pair.B.AcceptAsync(deadline.Token).AsTask();
+        await Task.WhenAll(pair.B.DisposeAsync().AsTask(), pair.B.DisposeAsync().AsTask()).WaitAsync(deadline.Token);
+        Assert.NotNull(await Record.ExceptionAsync(() => waiting.WaitAsync(deadline.Token)));
+    }
+
+    [Fact]
+    public async Task Concurrent_send_and_completion_rejects_late_send_without_killing_session()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(deadline.Token);
+        var receiver = await pair.B.AcceptAsync(deadline.Token);
+        await sender.SendAsync(new byte[] { 1 }, deadline.Token);
+        Task blocked = sender.SendAsync(new byte[] { 2 }, deadline.Token);
+        Assert.False(blocked.IsCompleted);
+        sender.SenderComplete();
+        await receiver.WaitSenderDoneAsync(deadline.Token);
+        using var lease = (await receiver.ReadAsync(deadline.Token))!;
+        lease.Dispose(); receiver.ReturnCredit();
+        Assert.NotNull(await Record.ExceptionAsync(() => blocked.WaitAsync(deadline.Token)));
+        receiver.Complete();
+        Assert.Equal(PeerTransferV2TerminalOutcome.Completed, await sender.WaitRetiredAsync(deadline.Token));
+        await receiver.WaitRetiredAsync(deadline.Token);
+    }
+
+    [Fact]
+    public async Task Concurrent_send_and_cancellation_complete_without_hanging()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        for (int i = 0; i < 20; i++)
+        {
+            var sender = await pair.A.OpenAsync(deadline.Token);
+            var receiver = await pair.B.AcceptAsync(deadline.Token);
+            Task send = Task.Run(() => sender.SendAsync(new byte[] { 1 }, deadline.Token));
+            Task cancel = Task.Run(receiver.Cancel);
+            await Task.WhenAll(cancel, sender.WaitRetiredAsync(deadline.Token), receiver.WaitRetiredAsync(deadline.Token)).WaitAsync(deadline.Token);
+            await Record.ExceptionAsync(() => send.WaitAsync(deadline.Token));
+        }
+    }
+
+    [Fact]
     public async Task Teardown_wakes_sender_waiting_for_credit()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
@@ -201,6 +315,12 @@ public sealed class PeerTransferV2SessionCoreTests
         }
         internal async Task SendRawAAsync(PeerTransferV2Frame frame, CancellationToken token) =>
             await PeerTransferV2Wire.WriteAsync(aStream, frame, 8192, token);
+        internal async Task SendPartialAndDisconnectAsync(CancellationToken token)
+        {
+            await aStream.WriteAsync(new byte[] { 0x32, 0x54, 0x47 }, token);
+            client.Client.LingerState = new LingerOption(true, 0);
+            client.Client.Dispose();
+        }
         public async ValueTask DisposeAsync() { await A.DisposeAsync(); await B.DisposeAsync(); client.Dispose(); server.Dispose(); listener.Stop(); cert.Dispose(); }
     }
 }

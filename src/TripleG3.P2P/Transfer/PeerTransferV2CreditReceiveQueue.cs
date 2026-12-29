@@ -22,6 +22,7 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
     private int availableCredits;
     private int returnableCredits;
     private bool completed;
+    private bool inputComplete;
     private bool disposed;
     private Exception? failure;
 
@@ -41,7 +42,7 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
         lock (gate)
         {
             ThrowIfUnavailable();
-            if (frame.IsEmpty || frame.Length > maximumFrameBytes || availableCredits == 0)
+            if (inputComplete || frame.IsEmpty || frame.Length > maximumFrameBytes || availableCredits == 0)
             {
                 var error = new InvalidDataException("Invalid frame or receive credit exceeded.");
                 AbortLocked(error);
@@ -87,7 +88,7 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
                 if (disposed) throw new ObjectDisposedException(nameof(PeerTransferV2CreditReceiveQueue));
                 if (failure is not null) throw new InvalidDataException("The receive queue failed.", failure);
                 if (queue.Reader.TryRead(out Lease? lease)) return lease;
-                if (completed) return null;
+                if (completed || inputComplete) return null;
             }
             await queue.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -125,6 +126,18 @@ internal sealed class PeerTransferV2CreditReceiveQueue : IDisposable
             availableCredits += credits;
             if (credits != 0) creditChanged = NewSignal();
             return credits;
+        }
+    }
+
+    // Finishing the input stream still permits the consumer to release buffers and return credit
+    // until the receiver selects its terminal outcome.
+    internal void CompleteInput()
+    {
+        lock (gate)
+        {
+            ThrowIfUnavailable();
+            inputComplete = true;
+            queue.Writer.TryComplete();
         }
     }
 
