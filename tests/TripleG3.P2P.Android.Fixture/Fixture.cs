@@ -111,6 +111,33 @@ internal static class Fixture
         }
     }
 
+    internal static async Task RunRemoteServerAsync(string root, CancellationToken token)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=p2p-phone", key, HashAlgorithmName.SHA256);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        using var listener = new TcpListener(IPAddress.Any, 48174);
+        listener.Start();
+        await File.WriteAllTextAsync(Path.Combine(root, "server-ready.txt"), Convert.ToHexString(SHA256.HashData(certificate.RawData)), token);
+        Guid? previous = null;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            using var client = await listener.AcceptTcpClientAsync(token);
+            using var tls = new SslStream(client.GetStream(), false, (_, remote, _, _) => remote is not null);
+            await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = certificate, ClientCertificateRequired = true }, token);
+            Require(tls.IsMutuallyAuthenticated && tls.RemoteCertificate is not null, "remote client TLS");
+            byte[] peer = tls.RemoteCertificate!.GetRawCertData();
+            var options = new PeerTransferSessionOptions(Guid.Parse("2cfd9b9b-4c14-4803-860d-72458cd16d33"), "phone", "desktop", "synthetic") { Authorizer = new Allow() };
+            ValueTask<bool> Pin(PeerTransferSessionHello hello, ReadOnlyMemory<byte> der, CancellationToken ct) => ValueTask.FromResult(hello.SenderDeviceId == "desktop" && der.Span.SequenceEqual(peer));
+            await using var session = await ExperimentalPeerControlSession.AcceptAsync(tls, options, Pin, cancellationToken: token);
+            if (previous is not null) Require(previous != session.ConnectionId, "fresh reconnect identity");
+            previous = session.ConnectionId;
+            var messaging = new ExperimentalPeerTypedMessaging(session, [ExperimentalPeerMessageRegistration.Create(1, MessageJson)]);
+            Require((await messaging.ReadAsync(token)).Value is Message message && message.Amount == 20 + attempt, "remote typed request");
+            await messaging.SendAsync(new Message(40 + attempt), token);
+        }
+    }
+
     private static void Require(bool condition, string step)
     {
         if (!condition) throw new InvalidOperationException("Synthetic check failed: " + step);

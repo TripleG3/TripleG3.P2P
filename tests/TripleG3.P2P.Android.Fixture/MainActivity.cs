@@ -26,6 +26,7 @@ public sealed class MainActivity : Activity
             await File.WriteAllTextAsync(resultPath, "RUNNING-2");
             string? host = Intent?.GetStringExtra("host");
             if (host is null) await Fixture.RunAsync(FilesDir!.AbsolutePath, deadline.Token);
+            else if (host == "listen") await Fixture.RunRemoteServerAsync(FilesDir!.AbsolutePath, deadline.Token);
             else
             {
                 string? port = Intent?.GetStringExtra("port");

@@ -8,10 +8,15 @@ using System.Text.Json.Serialization.Metadata;
 using TripleG3.P2P.Transfer;
 
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(180));
+if (args.Length == 3)
+{
+    await ClientAsync(args[0], int.Parse(args[1]), args[2], timeout.Token);
+    return;
+}
 using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
 var request = new CertificateRequest("CN=p2p-desktop", key, HashAlgorithmName.SHA256);
 using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
-using var listener = new TcpListener(IPAddress.Any, 0);
+using var listener = new TcpListener(IPAddress.Any, 48173);
 listener.Start();
 Console.WriteLine($"READY {((IPEndPoint)listener.LocalEndpoint).Port} {Convert.ToHexString(SHA256.HashData(certificate.RawData))}");
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web) { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
@@ -35,6 +40,35 @@ for (int iteration = 0; iteration < 2; iteration++)
     await messages.SendAsync(new Message(40 + iteration), timeout.Token);
 }
 Console.WriteLine("PEER PASS");
+
+static async Task ClientAsync(string host, int port, string pin, CancellationToken token)
+{
+    var expected = Convert.FromHexString(pin);
+    var json = new JsonSerializerOptions(JsonSerializerDefaults.Web) { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+    var registration = ExperimentalPeerMessageRegistration.Create(1, (JsonTypeInfo<Message>)json.GetTypeInfo(typeof(Message)));
+    Guid? previous = null;
+    for (int iteration = 0; iteration < 2; iteration++)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=p2p-desktop", key, HashAlgorithmName.SHA256);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        using var socket = new TcpClient();
+        await socket.ConnectAsync(IPAddress.Parse(host), port, token);
+        using var tls = new SslStream(socket.GetStream(), false, (_, remote, _, _) => remote is not null && CryptographicOperations.FixedTimeEquals(SHA256.HashData(remote.GetRawCertData()), expected));
+        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "p2p-phone", ClientCertificates = [certificate] }, token);
+        if (!tls.IsMutuallyAuthenticated) throw new InvalidOperationException("Synthetic mutual TLS failed.");
+        var options = new PeerTransferSessionOptions(Guid.Parse("2cfd9b9b-4c14-4803-860d-72458cd16d33"), "desktop", "phone", "synthetic") { Authorizer = new Allow() };
+        ValueTask<bool> Pin(PeerTransferSessionHello hello, ReadOnlyMemory<byte> der, CancellationToken ct) => ValueTask.FromResult(hello.SenderDeviceId == "phone" && CryptographicOperations.FixedTimeEquals(SHA256.HashData(der.Span), expected));
+        await using var session = await ExperimentalPeerControlSession.ConnectAsync(tls, options, Pin, cancellationToken: token);
+        if (previous == session.ConnectionId) throw new InvalidOperationException("Reconnect did not create a new session.");
+        previous = session.ConnectionId;
+        var messages = new ExperimentalPeerTypedMessaging(session, [registration]);
+        await messages.SendAsync(new Message(20 + iteration), token);
+        if ((await messages.ReadAsync(token)).Value is not Message response || response.Amount != 40 + iteration)
+            throw new InvalidDataException("Unexpected synthetic response.");
+    }
+    Console.WriteLine("PEER PASS");
+}
 
 sealed record Message(int Amount);
 sealed class Allow : IPeerTransferSessionAuthorizer
