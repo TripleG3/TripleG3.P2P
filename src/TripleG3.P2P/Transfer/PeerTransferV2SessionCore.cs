@@ -3,7 +3,7 @@ using System.Threading.Channels;
 
 namespace TripleG3.P2P.Transfer;
 
-// Test-only prototype: no public registration. One active transfer in each session; queue-full,
+// One active transfer in each session; queue-full,
 // uncertain writes, protocol errors and cancellation after open abort the entire session.
 // Approval callbacks must promptly honor cancellation; DisposeAsync drains them and can otherwise
 // wait indefinitely. Hosts must not perform detached work beyond the callback's completion.
@@ -39,6 +39,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     }
 
     internal Guid ConnectionId => negotiated.State.Epoch;
+    internal int RemoteFrameBytes => negotiated.RemoteFrameBytes;
 
     internal static async Task<PeerTransferV2SessionCore> CreateAsync(SslStream stream, PeerTransferV2NegotiationOptions options, bool initiator, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound, CancellationToken token)
     {
@@ -226,7 +227,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     {
         t.sequence.Apply(kind, true); t.receive!.Complete(); negotiated.State.MarkTerminal(t.Id);
         if (kind != PeerTransferV2FrameKind.TransferCompleted)
-            t.senderDone.TrySetException(new OperationCanceledException("Transfer ended before sender completion."));
+            t.senderDone.TrySetCanceled();
         SendLocked(new(kind, t.Id, ReadOnlyMemory<byte>.Empty));
     }
     private void FenceLocked(Transfer t)
@@ -342,7 +343,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         internal readonly TaskCompletionSource<bool> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource<bool> senderDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource<PeerTransferV2TerminalOutcome> retired = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal bool fenceWritten, ackReceived, ackFinalized, sendStopped;
+        internal bool fenceWritten, ackReceived, ackFinalized, sendStopped, endRequested;
         internal Task? ackWrite;
         private ulong creditSequence;
         internal Transfer(PeerTransferV2SessionCore owner, PeerTransferV2Id id, bool sender, byte[] metadata)
@@ -367,16 +368,24 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
                 }
                 catch { owner.StopLocked(); throw; }
             }
-            await written.ConfigureAwait(false);
+            try { await written.ConfigureAwait(false); }
+            catch (Exception error) { owner.Stop(); throw new IOException("Transfer write failed.", error); }
         }
         internal ValueTask<PeerTransferV2CreditReceiveQueue.Lease?> ReadAsync(CancellationToken token) =>
             receive is null ? throw new InvalidOperationException("Only the receiver reads data.") : receive.ReadAsync(token);
-        internal void ReturnCredit()
+        internal void ReturnCredit() => ReturnCreditCore(false);
+        internal void ReturnCreditIfActive() => ReturnCreditCore(true);
+        private void ReturnCreditCore(bool ignoreTerminal)
         {
             if (sender) throw new InvalidOperationException("Only the receiver returns credit.");
             lock (owner.gate)
             {
-                owner.EnsureCurrent(this); int count = receive!.TakeReturnedCredits(); if (count == 0) return;
+                if (ignoreTerminal && (owner.closed || !ReferenceEquals(owner.active, this) || sequence.Outcome != PeerTransferV2TerminalOutcome.None)) return;
+                owner.EnsureCurrent(this);
+                int count;
+                try { count = receive!.TakeReturnedCredits(); }
+                catch { owner.StopLocked(); throw; }
+                if (count == 0) return;
                 try
                 {
                     sequence.Apply(PeerTransferV2FrameKind.Credit, true);
@@ -391,6 +400,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
             lock (owner.gate)
             {
                 owner.EnsureCurrent(this);
+                if (sendStopped) throw new InvalidOperationException("The sender has stopped sending data.");
                 try { sequence.Apply(PeerTransferV2FrameKind.SenderCompleted, true); sendStopped = true; owner.SendLocked(new(PeerTransferV2FrameKind.SenderCompleted, Id, ReadOnlyMemory<byte>.Empty)); }
                 catch { owner.StopLocked(); throw; }
             }
@@ -398,17 +408,26 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         internal void Complete()
         {
             if (sender) throw new InvalidOperationException("Only the receiver decides completion.");
-            lock (owner.gate) { owner.EnsureCurrent(this); try { owner.OutcomeLocked(this, PeerTransferV2FrameKind.TransferCompleted); } catch { owner.StopLocked(); throw; } }
+            lock (owner.gate)
+            {
+                owner.EnsureCurrent(this);
+                if (sequence.Outcome != PeerTransferV2TerminalOutcome.None) throw new InvalidOperationException("The transfer has already ended.");
+                try { owner.OutcomeLocked(this, PeerTransferV2FrameKind.TransferCompleted); } catch { owner.StopLocked(); throw; }
+            }
         }
-        internal void Cancel()
+        internal void Cancel() => End(PeerTransferV2FrameKind.Cancel);
+        internal void Fail() => End(PeerTransferV2FrameKind.Failed);
+        private void End(PeerTransferV2FrameKind kind)
         {
             lock (owner.gate)
             {
                 owner.EnsureCurrent(this);
+                if (endRequested || sequence.Outcome != PeerTransferV2TerminalOutcome.None) throw new InvalidOperationException("The transfer has already ended.");
                 try
                 {
-                    if (!sender) owner.OutcomeLocked(this, PeerTransferV2FrameKind.Cancel);
-                    else { sequence.Apply(PeerTransferV2FrameKind.Cancel, true); sendStopped = true; owner.SendLocked(new(PeerTransferV2FrameKind.Cancel, Id, ReadOnlyMemory<byte>.Empty)); }
+                    endRequested = true;
+                    if (!sender) owner.OutcomeLocked(this, kind);
+                    else { sequence.Apply(kind, true); sendStopped = true; owner.SendLocked(new(kind, Id, ReadOnlyMemory<byte>.Empty)); }
                 }
                 catch { owner.StopLocked(); throw; }
             }
