@@ -1,5 +1,7 @@
 namespace TripleG3.P2P.Transfer;
 
+internal sealed class PeerTransferV2ReceiveBudgetExhaustedException() : InvalidOperationException("The session receive budget is exhausted.");
+
 // Reserve worst-case credit capacity before advertising it. A reservation outlives its queue
 // when a completed transfer still has consumer-owned leases.
 internal sealed class PeerTransferV2ReceiveBudget
@@ -23,7 +25,7 @@ internal sealed class PeerTransferV2ReceiveBudget
         long bytes = (long)credits * maximumFrameBytes;
         lock (gate)
         {
-            if (bytes > maximumBytes - reservedBytes) throw new InvalidOperationException("The session receive budget is exhausted.");
+            if (bytes > maximumBytes - reservedBytes) throw new PeerTransferV2ReceiveBudgetExhaustedException();
             reservedBytes += bytes;
         }
         return new Reservation(this, bytes);

@@ -225,6 +225,49 @@ public sealed class PeerTransferV2SessionCoreTests
     }
 
     [Fact]
+    public async Task Next_open_waits_for_ack_write_completion_after_peer_receives_ack()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        var written = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextOpenRead = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int openCount = 0, approvalCount = 0;
+        await using var pair = await Pair.CreateAsync(deadline.Token,
+            approve: (_, _, _) => { Interlocked.Increment(ref approvalCount); return ValueTask.FromResult(true); },
+            afterBFrameWrite: async (frame, token) =>
+            {
+                if (frame.Kind == PeerTransferV2FrameKind.FenceAcknowledgement && frame.Id.Sequence == 1)
+                {
+                    written.TrySetResult(true);
+                    await release.Task.WaitAsync(token);
+                }
+            },
+            onBOpenRead: () => { if (Interlocked.Increment(ref openCount) == 2) nextOpenRead.TrySetResult(true); });
+        try
+        {
+            var first = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
+            var firstReceiver = await pair.B.AcceptAsync(deadline.Token);
+            first.Cancel();
+            await written.Task.WaitAsync(deadline.Token);
+            Assert.Equal(PeerTransferV2TerminalOutcome.Cancelled, await first.WaitRetiredAsync(deadline.Token));
+            Assert.False(firstReceiver.WaitRetiredAsync(deadline.Token).IsCompleted);
+            var next = pair.A.OpenAsync(new byte[] { 2 }, deadline.Token);
+            await nextOpenRead.Task.WaitAsync(deadline.Token);
+            Assert.False(next.IsCompleted);
+            Assert.Equal(1, Volatile.Read(ref approvalCount));
+            release.TrySetResult(true);
+            var sender = await next.WaitAsync(deadline.Token);
+            var receiver = await pair.B.AcceptAsync(deadline.Token);
+            Assert.Equal(new byte[] { 2 }, receiver.Metadata.ToArray());
+            sender.Cancel();
+            Assert.Equal(PeerTransferV2TerminalOutcome.Cancelled, await sender.WaitRetiredAsync(deadline.Token));
+            Assert.Equal(PeerTransferV2TerminalOutcome.Cancelled, await receiver.WaitRetiredAsync(deadline.Token));
+            Assert.Equal(PeerTransferV2TerminalOutcome.Cancelled, await firstReceiver.WaitRetiredAsync(deadline.Token));
+        }
+        finally { release.TrySetResult(true); }
+    }
+
+    [Fact]
     public async Task Cancellation_retires_and_session_remains_usable()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
@@ -375,8 +418,13 @@ public sealed class PeerTransferV2SessionCoreTests
         await receiver.WaitRetiredAsync(deadline.Token);
         Assert.Equal((byte)7, retained.Memory.Span[0]);
         var second = pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
-        Assert.NotNull(await Record.ExceptionAsync(() => second.WaitAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => second.WaitAsync(deadline.Token)));
         retained.Dispose();
+        var third = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
+        var thirdReceiver = await pair.B.AcceptAsync(deadline.Token);
+        third.Cancel();
+        await third.WaitRetiredAsync(deadline.Token);
+        await thirdReceiver.WaitRetiredAsync(deadline.Token);
     }
 
     [Fact]
@@ -641,7 +689,8 @@ public sealed class PeerTransferV2SessionCoreTests
         internal PeerTransferV2SessionCore B { get; }
         private Pair(TcpListener listener, TcpClient client, TcpClient server, X509Certificate2 cert, SslStream aStream, SslStream bStream, FaultingNetworkStream? fault, PeerTransferV2SessionCore a, PeerTransferV2SessionCore b)
         { this.listener = listener; this.client = client; this.server = server; this.cert = cert; this.aStream = aStream; this.bStream = bStream; this.fault = fault; A = a; B = b; }
-        internal static async Task<Pair> CreateAsync(CancellationToken token, bool injectFault = false, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>>? approve = null, int bControlLimit = 4096)
+        internal static async Task<Pair> CreateAsync(CancellationToken token, bool injectFault = false, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>>? approve = null, int bControlLimit = 4096,
+            Func<PeerTransferV2Frame, CancellationToken, ValueTask>? afterBFrameWrite = null, Action? onBOpenRead = null)
         {
             using RSA key = RSA.Create(2048);
             var request = new CertificateRequest("CN=fixture", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -658,7 +707,7 @@ public sealed class PeerTransferV2SessionCoreTests
             PeerTransferV2NegotiationOptions Options(string local, string remote) => new(new PeerTransferSessionOptions(id, local, remote, "grant") { Authorizer = new Allow(), MaximumConcurrentTransfers = 1 }, 1, 1, 32, 32)
             { CertificateAuthorizer = (hello, actualCertificate, _) => ValueTask.FromResult(hello.SenderDeviceId == remote && actualCertificate.Span.SequenceEqual(cert.RawData)) };
             var at = PeerTransferV2SessionCore.CreateAsync(a, Options("a", "b"), true, (_, _, _) => ValueTask.FromResult(true), token);
-            var bt = PeerTransferV2SessionCore.CreateAsync(b, Options("b", "a") with { ReceiveControlBytes = bControlLimit }, false, approve ?? ((_, _, _) => ValueTask.FromResult(true)), token);
+            var bt = PeerTransferV2SessionCore.CreateAsync(b, Options("b", "a") with { ReceiveControlBytes = bControlLimit, AfterFrameWrite = afterBFrameWrite, OpenReadObserver = onBOpenRead }, false, approve ?? ((_, _, _) => ValueTask.FromResult(true)), token);
             await Task.WhenAll(at, bt);
             return new(listener, client, server, cert, a, b, fault, await at, await bt);
         }

@@ -202,7 +202,7 @@ public sealed class PeerTransferV2CreditReceiveQueueTests
         var first = new PeerTransferV2CreditReceiveQueue(budget, 2, 4);
         var second = new PeerTransferV2CreditReceiveQueue(budget, 1, 4);
         Assert.Equal(12, budget.ReservedBytes);
-        Assert.Throws<InvalidOperationException>(() => new PeerTransferV2CreditReceiveQueue(budget, 1, 1));
+        Assert.Throws<PeerTransferV2ReceiveBudgetExhaustedException>(() => new PeerTransferV2CreditReceiveQueue(budget, 1, 1));
         first.Enqueue(new byte[] { 1 });
         var lease = (await first.ReadAsync())!;
         first.Dispose();
@@ -230,7 +230,7 @@ public sealed class PeerTransferV2CreditReceiveQueueTests
         failed.Enqueue(new byte[] { 2 });
         Assert.Throws<InvalidDataException>(() => failed.Enqueue(new byte[] { 3 }));
         Assert.Equal(4, budget.ReservedBytes);
-        Assert.Throws<InvalidOperationException>(() => new PeerTransferV2CreditReceiveQueue(budget, 2, 4));
+        Assert.Throws<PeerTransferV2ReceiveBudgetExhaustedException>(() => new PeerTransferV2CreditReceiveQueue(budget, 2, 4));
         retained.Dispose();
         Assert.Equal(0, budget.ReservedBytes);
     }
@@ -251,7 +251,7 @@ public sealed class PeerTransferV2CreditReceiveQueueTests
         Assert.Equal(0, budget.ReservedBytes);
         Assert.Throws<ArgumentOutOfRangeException>(() => new PeerTransferV2ReceiveBudget(0));
         var tiny = new PeerTransferV2ReceiveBudget(1);
-        Assert.Throws<InvalidOperationException>(() => new PeerTransferV2CreditReceiveQueue(tiny, 1024, 16 * 1024 * 1024));
+        Assert.Throws<PeerTransferV2ReceiveBudgetExhaustedException>(() => new PeerTransferV2CreditReceiveQueue(tiny, 1024, 16 * 1024 * 1024));
         Assert.Equal(0, tiny.ReservedBytes);
     }
 

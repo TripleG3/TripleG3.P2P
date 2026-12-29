@@ -8,7 +8,7 @@ namespace TripleG3.P2P.Transfer;
 /// Both peers must use this API; it does not fall back to v1. The host validates certificate chains,
 /// binds the certificate to the expected device, authorizes the session, and approves every inbound
 /// transfer. Callbacks must honor cancellation promptly and must not start detached work; teardown
-/// drains them. One transfer may be active per session. Control-only sessions reject these offers.
+/// drains them. Up to two transfers may be active per session. Control-only and older transfer sessions reject negotiation.
 /// Argument and TLS precondition failures leave stream ownership with the caller; after those checks
 /// the session owns the stream, including negotiation failures. Dispose the session asynchronously.
 /// </remarks>
@@ -53,9 +53,9 @@ public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(approveInbound);
         options.Validate();
         if (options.Authorizer is null) throw new ArgumentException("Host session authorization is required.", nameof(options));
-        var effective = options with { MaximumConcurrentTransfers = 1 };
-        var config = new PeerTransferV2NegotiationOptions(effective, 1, Credits, FrameBytes, Credits * FrameBytes)
-        { CertificateAuthorizer = certificateAuthorizer };
+        var effective = options with { MaximumConcurrentTransfers = 2 };
+        var config = new PeerTransferV2NegotiationOptions(effective, 2, Credits, FrameBytes, 2 * Credits * FrameBytes)
+        { CertificateAuthorizer = certificateAuthorizer, ConcurrentTransfers = true };
         async ValueTask<bool> Approve(PeerTransferV2Id _, ReadOnlyMemory<byte> envelope, CancellationToken ct)
         {
             if (!TryParse(envelope, out int length)) return false;
@@ -73,7 +73,9 @@ public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
     }
 
     /// <summary>Requests an outbound transfer. A rejected offer throws IOException.</summary>
-    /// <remarks>Cancellation after open admission closes the session. Metadata is opaque and copied.</remarks>
+    /// <remarks>At most two transfers in either direction may be active, including pending approvals and retirement.
+    /// A full capacity or sequence window throws InvalidOperationException without waiting; a peer at capacity
+    /// may reject an offer. Cancellation after open admission closes the session. Metadata is opaque and copied.</remarks>
     public async Task<ExperimentalPeerTransferSender> OpenAsync(ReadOnlyMemory<byte> metadata, int length, CancellationToken cancellationToken = default)
     {
         if (metadata.Length > MaximumMetadataBytes) throw new ArgumentOutOfRangeException(nameof(metadata));

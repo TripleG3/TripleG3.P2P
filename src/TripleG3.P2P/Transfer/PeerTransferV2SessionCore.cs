@@ -3,8 +3,7 @@ using System.Threading.Channels;
 
 namespace TripleG3.P2P.Transfer;
 
-// One active transfer in each session; queue-full,
-// uncertain writes, protocol errors and cancellation after open abort the entire session.
+// Queue-full, uncertain writes, protocol errors and cancellation after open abort the entire session.
 // Approval callbacks must promptly honor cancellation; DisposeAsync drains them and can otherwise
 // wait indefinitely. Hosts must not perform detached work beyond the callback's completion.
 internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
@@ -15,7 +14,8 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     private readonly PeerTransferV2NegotiationOptions options;
     private readonly PeerTransferV2ReceiveBudget budget;
     private readonly PeerTransferV2OutboundDispatcher outbound;
-    private readonly Channel<Transfer> incoming = Channel.CreateBounded<Transfer>(1);
+    private readonly Queue<Transfer> incoming = new();
+    private TaskCompletionSource<bool> incomingChanged = NewIncomingSignal();
     private readonly Channel<ControlMessage> controls = Channel.CreateBounded<ControlMessage>(8);
     private readonly PeerTransferV2Origin localOrigin;
     private ulong sentControlSequence, receivedControlSequence;
@@ -24,7 +24,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     private readonly Task reader;
     private readonly Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound;
     private readonly HashSet<Task> maintenance = [];
-    private Transfer? active;
+    private readonly Dictionary<PeerTransferV2Id, Transfer> active = [];
     private bool closed;
     private Task? disposal;
     private Task shutdownCompletion = Task.CompletedTask;
@@ -34,7 +34,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         this.stream = stream; this.negotiated = negotiated; this.options = options; this.approveInbound = approveInbound;
         localOrigin = initiator ? PeerTransferV2Origin.Initiator : PeerTransferV2Origin.Acceptor;
         budget = new(options.ReceiveBudgetBytes);
-        outbound = new(stream, 32, 1024 * 1024, Math.Max(8192, negotiated.RemoteFrameBytes));
+        outbound = new(stream, 32, 1024 * 1024, Math.Max(8192, negotiated.RemoteFrameBytes), options.AfterFrameWrite);
         reader = ReadLoop();
     }
 
@@ -46,7 +46,9 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.Session);
         ArgumentNullException.ThrowIfNull(approveInbound);
-        if (options.Session.MaximumConcurrentTransfers != 1) throw new ArgumentException("Prototype requires capacity one.", nameof(options));
+        if (options.Session.MaximumConcurrentTransfers != (options.ConcurrentTransfers ? 2 : 1)) throw new ArgumentException("Invalid prototype capacity.", nameof(options));
+        if (options.ConcurrentTransfers && options.ReceiveBudgetBytes < (long)options.Session.MaximumConcurrentTransfers * options.ReceiveCredits * options.ReceiveFrameBytes)
+            throw new ArgumentException("Receive budget cannot cover all concurrent transfers.", nameof(options));
         if (options.CertificateAuthorizer is null) throw new ArgumentException("Certificate-bound authorization is required.", nameof(options));
         var result = await PeerTransferV2Negotiation.NegotiateAsync(stream, options, initiator, token).ConfigureAwait(false);
         try { return new(stream, result, options, initiator, approveInbound); }
@@ -62,10 +64,10 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         {
             EnsureOpen();
             FinalizeWrittenAckLocked();
-            if (active is not null || !negotiated.State.TryReserveLocal(out var id)) throw new InvalidOperationException("Transfer capacity unavailable.");
+            if (!negotiated.State.TryReserveLocal(out var id)) throw new InvalidOperationException("Transfer capacity unavailable.");
             try
             {
-                t = new(this, id, true, metadata.ToArray()); active = t;
+                t = new(this, id, true, metadata.ToArray()); active.Add(id, t);
                 SendLocked(new(PeerTransferV2FrameKind.Open, id, t.Metadata));
             }
             catch { StopLocked(); throw; }
@@ -78,13 +80,16 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     {
         while (true)
         {
-            if (!await incoming.Reader.WaitToReadAsync(token).ConfigureAwait(false)) throw new IOException("Session closed.");
+            token.ThrowIfCancellationRequested();
+            Task signal;
             lock (gate)
             {
                 EnsureOpen();
-                if (!incoming.Reader.TryRead(out Transfer? transfer)) continue;
-                if (ReferenceEquals(active, transfer)) return transfer;
+                token.ThrowIfCancellationRequested();
+                if (incoming.TryDequeue(out Transfer? transfer)) return transfer;
+                signal = incomingChanged.Task;
             }
+            await signal.WaitAsync(token).ConfigureAwait(false);
         }
     }
 
@@ -125,6 +130,20 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
             while (true)
             {
                 var frame = await PeerTransferV2Wire.ReadAsync(stream, Math.Max(8192, options.ReceiveFrameBytes), shutdown.Token).ConfigureAwait(false);
+                // The peer can observe an acknowledgement before its local write task completes.
+                // Do not advance the remote sequence window until prior acknowledgements settle.
+                if (frame.Kind == PeerTransferV2FrameKind.Open)
+                {
+                    if (frame.Payload.IsEmpty || frame.Payload.Length > 4096) throw new InvalidDataException("Invalid transfer metadata.");
+                    Task[] pending;
+                    lock (gate)
+                    {
+                        EnsureOpen();
+                        pending = active.Values.Where(t => t.ackWrite is not null && !t.ackFinalized).Select(t => t.ackWrite!).ToArray();
+                    }
+                    options.OpenReadObserver?.Invoke();
+                    await Task.WhenAll(pending).WaitAsync(shutdown.Token).ConfigureAwait(false);
+                }
                 lock (gate) { EnsureOpen(); DispatchLocked(frame); }
             }
         }
@@ -149,13 +168,19 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
             if (frame.Payload.IsEmpty || frame.Payload.Length > 4096) throw new InvalidDataException("Invalid transfer metadata.");
             FinalizeWrittenAckLocked();
             if (!negotiated.State.ReceiveOpen(frame.Id)) { SendLocked(new(PeerTransferV2FrameKind.OpenRejected, frame.Id, ReadOnlyMemory<byte>.Empty)); return; }
-            if (active is not null) throw new InvalidDataException("Unexpected open.");
-            var t = new Transfer(this, frame.Id, false, frame.Payload.ToArray()); active = t;
+            Transfer t;
+            try { t = new Transfer(this, frame.Id, false, frame.Payload.ToArray()); }
+            catch (PeerTransferV2ReceiveBudgetExhaustedException)
+            {
+                negotiated.State.RejectInboundOpen(frame.Id);
+                SendLocked(new(PeerTransferV2FrameKind.OpenRejected, frame.Id, ReadOnlyMemory<byte>.Empty));
+                return;
+            }
+            active.Add(frame.Id, t);
             TrackLocked(ApproveInboundAsync(t));
             return;
         }
-        var transfer = active;
-        if (transfer is null || transfer.Id != frame.Id) throw new InvalidDataException("Unknown transfer.");
+        if (!active.TryGetValue(frame.Id, out var transfer)) throw new InvalidDataException("Unknown transfer.");
         negotiated.State.ValidateInboundFrame(frame.Id);
         if (frame.Kind == PeerTransferV2FrameKind.OpenAccepted)
         {
@@ -167,7 +192,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         {
             Empty(frame);
             if (!transfer.sender || !transfer.opened.TrySetException(new IOException("Transfer rejected."))) throw new InvalidDataException("Unexpected rejection.");
-            negotiated.State.ReceiveOpenRejection(frame.Id); transfer.credit!.Close(); active = null; return;
+            negotiated.State.ReceiveOpenRejection(frame.Id); transfer.credit!.Close(); active.Remove(frame.Id); return;
         }
         if (transfer.sender ? !transfer.opened.Task.IsCompletedSuccessfully : !transfer.approved)
             throw new InvalidDataException("Transfer frame arrived before open acceptance.");
@@ -207,16 +232,19 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
             bool accepted = await approveInbound(t.Id, t.Metadata.ToArray(), shutdown.Token).ConfigureAwait(false);
             lock (gate)
             {
-                if (closed || !ReferenceEquals(active, t)) return;
+                if (closed || !IsCurrent(t)) return;
                 if (!accepted)
                 {
                     negotiated.State.RejectInboundOpen(t.Id);
-                    t.receive!.Dispose(); active = null;
+                    t.receive!.Dispose(); active.Remove(t.Id);
                     SendLocked(new(PeerTransferV2FrameKind.OpenRejected, t.Id, ReadOnlyMemory<byte>.Empty));
                     return;
                 }
                 t.approved = true;
-                if (!incoming.Writer.TryWrite(t)) throw new InvalidDataException("Inbound notification overflow.");
+                if (incoming.Count >= options.Session.MaximumConcurrentTransfers) throw new InvalidDataException("Inbound notification overflow.");
+                incoming.Enqueue(t);
+                incomingChanged.TrySetResult(true);
+                incomingChanged = NewIncomingSignal();
                 SendLocked(new(PeerTransferV2FrameKind.OpenAccepted, t.Id, ReadOnlyMemory<byte>.Empty));
             }
         }
@@ -246,7 +274,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     private void FinishSenderRetirementLocked(Transfer t)
     {
         if (!t.fenceWritten || !t.ackReceived) return;
-        active = null; t.credit!.Close(); t.retired.TrySetResult(t.sequence.Outcome);
+        active.Remove(t.Id); t.credit!.Close(); t.retired.TrySetResult(t.sequence.Outcome);
     }
     private async Task FinishAck(Transfer t, Task written)
     {
@@ -263,16 +291,21 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     }
     private void FinalizeWrittenAckLocked()
     {
-        if (active is { ackWrite: not null } retiring && retiring.ackWrite.IsCompletedSuccessfully)
-            FinishAckLocked(retiring);
+        foreach (var retiring in active.Values.ToArray())
+            if (retiring.ackWrite is { IsCompletedSuccessfully: true }) FinishAckLocked(retiring);
     }
     private void FinishAckLocked(Transfer t)
     {
         if (t.ackFinalized) return;
         negotiated.State.AcknowledgementWritten(t.Id);
         t.ackFinalized = true;
-        if (incoming.Reader.TryPeek(out var pending) && ReferenceEquals(pending, t)) incoming.Reader.TryRead(out _);
-        active = null; t.receive!.Dispose(); t.retired.TrySetResult(t.sequence.Outcome);
+        int pendingCount = incoming.Count;
+        for (int i = 0; i < pendingCount; i++)
+        {
+            var pending = incoming.Dequeue();
+            if (!ReferenceEquals(pending, t)) incoming.Enqueue(pending);
+        }
+        active.Remove(t.Id); t.receive!.Dispose(); t.retired.TrySetResult(t.sequence.Outcome);
     }
     private Task SendLocked(PeerTransferV2Frame frame)
     {
@@ -289,23 +322,24 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         _ = task.ContinueWith(completed => { lock (gate) maintenance.Remove(completed); }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
     private async Task Observe(Task written) { try { await written.ConfigureAwait(false); } catch { Stop(); } }
+    private static TaskCompletionSource<bool> NewIncomingSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     private static void Empty(PeerTransferV2Frame frame) { if (!frame.Payload.IsEmpty) throw new InvalidDataException("Invalid control payload."); }
     private void EnsureOpen() { if (closed) throw new IOException("Session closed."); }
-    private void EnsureCurrent(Transfer transfer) { EnsureOpen(); if (!ReferenceEquals(active, transfer)) throw new InvalidOperationException("Transfer is no longer active."); }
+    private bool IsCurrent(Transfer transfer) => active.TryGetValue(transfer.Id, out var current) && ReferenceEquals(current, transfer);
+    private void EnsureCurrent(Transfer transfer) { EnsureOpen(); if (!IsCurrent(transfer)) throw new InvalidOperationException("Transfer is no longer active."); }
     private void Stop() { lock (gate) StopLocked(); }
     private void StopLocked()
     {
         if (closed) return;
-        closed = true; negotiated.State.Close(); incoming.Writer.TryComplete(new IOException("Session closed."));
+        closed = true; negotiated.State.Close(); incoming.Clear(); incomingChanged.TrySetResult(true);
         controls.Writer.TryComplete(new IOException("Session closed."));
-        while (incoming.Reader.TryRead(out _)) { }
         while (controls.Reader.TryRead(out _)) { }
-        if (active is { } t)
+        foreach (var t in active.Values)
         {
             t.credit?.Close(); t.receive?.Dispose();
             t.opened.TrySetException(new IOException("Session closed.")); t.senderDone.TrySetException(new IOException("Session closed.")); t.retired.TrySetException(new IOException("Session closed."));
-            active = null;
         }
+        active.Clear();
         shutdownCompletion = Task.Run(() =>
         {
             try { shutdown.Cancel(); } catch { }
@@ -380,7 +414,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
             if (sender) throw new InvalidOperationException("Only the receiver returns credit.");
             lock (owner.gate)
             {
-                if (ignoreTerminal && (owner.closed || !ReferenceEquals(owner.active, this) || sequence.Outcome != PeerTransferV2TerminalOutcome.None)) return;
+                if (ignoreTerminal && (owner.closed || !owner.IsCurrent(this) || sequence.Outcome != PeerTransferV2TerminalOutcome.None)) return;
                 owner.EnsureCurrent(this);
                 int count;
                 try { count = receive!.TakeReturnedCredits(); }

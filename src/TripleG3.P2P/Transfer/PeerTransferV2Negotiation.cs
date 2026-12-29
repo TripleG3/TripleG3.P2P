@@ -11,6 +11,10 @@ internal sealed record PeerTransferV2NegotiationOptions(
     // The callback receives a copy of the actual remote TLS certificate, not peer-supplied claims.
     internal Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>>? CertificateAuthorizer { get; init; }
     internal int ReceiveControlBytes { get; init; } = 4096;
+    internal bool ConcurrentTransfers { get; init; }
+    // Internal synchronization probes for deterministic transport-race tests.
+    internal Func<PeerTransferV2Frame, CancellationToken, ValueTask>? AfterFrameWrite { get; init; }
+    internal Action? OpenReadObserver { get; init; }
 }
 
 internal sealed record PeerTransferV2Negotiated(
@@ -28,6 +32,7 @@ internal static class PeerTransferV2Negotiation
 {
     private const int MaximumHandshakePayload = 8192;
     private const uint SessionControlCapability = 1;
+    private const uint ConcurrentTransfersCapability = 2;
     internal const int MaximumControlBytes = 4096;
     private const int MaximumTextBytes = 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
@@ -46,12 +51,13 @@ internal static class PeerTransferV2Negotiation
             throw new ArgumentException("A mutually authenticated TLS stream with the correct role is required.", nameof(stream));
         try
         {
-            ValidateLimits(options.SequenceWindow, options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, SessionControlCapability, options.ReceiveControlBytes);
+            uint capabilities = SessionControlCapability | (options.ConcurrentTransfers ? ConcurrentTransfersCapability : 0);
+            ValidateLimits(options.SequenceWindow, options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, capabilities, options.ReceiveControlBytes);
             using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(options.Session.HandshakeTimeout);
             var local = new Hello(options.Session.SessionId, options.Session.LocalDeviceId, options.Session.RemoteDeviceId,
                 options.Session.SessionGrant, new PeerTransferV2Offer(2, Guid.NewGuid(), options.Session.MaximumConcurrentTransfers, options.SequenceWindow),
-                options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, SessionControlCapability, options.ReceiveControlBytes);
+                options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, capabilities, options.ReceiveControlBytes);
             byte[] localPayload = Encode(local);
             Hello remote;
             byte[] initiatorPayload, acceptorPayload;
@@ -114,11 +120,16 @@ internal static class PeerTransferV2Negotiation
             string.IsNullOrWhiteSpace(remote.Grant) || remote.Offer.Version != 2 || remote.Offer.Nonce == Guid.Empty || remote.Offer.MaximumActiveTransfers is < 1 or > 1024)
             throw new InvalidDataException("Invalid v2 peer hello.");
         ValidateLimits(remote.Offer.SequenceWindow, remote.Credits, remote.FrameBytes, remote.Budget, remote.Capabilities, remote.ControlBytes);
+        uint expected = SessionControlCapability | (options.ConcurrentTransfers ? ConcurrentTransfersCapability : 0);
+        if (remote.Capabilities != expected || (options.ConcurrentTransfers &&
+            (remote.Offer.MaximumActiveTransfers != 2 || remote.Offer.SequenceWindow < 2 ||
+             remote.Budget < (long)remote.Offer.MaximumActiveTransfers * remote.Credits * remote.FrameBytes)))
+            throw new InvalidDataException("Incompatible concurrent-transfer limits.");
     }
 
     private static void ValidateLimits(int window, int credits, int frameBytes, long budget, uint capabilities, int controlBytes)
     {
-        if (capabilities != SessionControlCapability || controlBytes is < 1 or > MaximumControlBytes || window is < 1 or > 1024 || credits is < 1 or > 1024 || frameBytes is < 1 or > PeerTransferV2Wire.HardMaximumPayloadBytes || budget < (long)credits * frameBytes)
+        if (capabilities is not (SessionControlCapability or (SessionControlCapability | ConcurrentTransfersCapability)) || controlBytes is < 1 or > MaximumControlBytes || window is < 1 or > 1024 || credits is < 1 or > 1024 || frameBytes is < 1 or > PeerTransferV2Wire.HardMaximumPayloadBytes || budget < (long)credits * frameBytes)
             throw new InvalidDataException("Invalid v2 receive limits.");
     }
 

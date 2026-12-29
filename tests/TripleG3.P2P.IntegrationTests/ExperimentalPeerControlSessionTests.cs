@@ -128,6 +128,314 @@ public sealed class ExperimentalPeerControlSessionTests
     }
 
     [Fact]
+    public async Task Simultaneous_public_opens_transfer_512k_in_both_directions_repeatedly()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(60));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        int approvals = 0;
+        var bothApproving = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        async ValueTask<bool> Approve(ReadOnlyMemory<byte> metadata, int length, CancellationToken token)
+        {
+            Assert.Single(metadata.ToArray());
+            Assert.Equal(512 * 1024, length);
+            if (Interlocked.Increment(ref approvals) % 2 == 0) bothApproving.TrySetResult(true);
+            await bothApproving.Task.WaitAsync(token);
+            return true;
+        }
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), Approve, deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), Approve, deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        for (int round = 0; round < 4; round++)
+        {
+            bothApproving = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[] left = RandomNumberGenerator.GetBytes(512 * 1024);
+            byte[] right = RandomNumberGenerator.GetBytes(512 * 1024);
+            var leftOpen = a.OpenAsync(new byte[] { 1 }, left.Length, deadline.Token);
+            var rightOpen = b.OpenAsync(new byte[] { 2 }, right.Length, deadline.Token);
+            await bothApproving.Task.WaitAsync(deadline.Token);
+            await Task.WhenAll(leftOpen, rightOpen).WaitAsync(deadline.Token);
+            var leftSender = await leftOpen; var rightSender = await rightOpen;
+            var leftReceiver = await a.AcceptTransferAsync(deadline.Token);
+            var rightReceiver = await b.AcceptTransferAsync(deadline.Token);
+            Assert.Equal(new byte[] { 2 }, leftReceiver.Metadata.ToArray());
+            Assert.Equal(new byte[] { 1 }, rightReceiver.Metadata.ToArray());
+            await Assert.ThrowsAsync<InvalidOperationException>(() => a.OpenAsync(new byte[] { 3 }, 0, deadline.Token));
+            async Task Send(ExperimentalPeerTransferSender sender, byte[] data, int chunk)
+            {
+                for (int offset = 0; offset < data.Length; offset += chunk)
+                    await sender.SendAsync(data.AsMemory(offset, Math.Min(chunk, data.Length - offset)), deadline.Token);
+                await sender.FinishAsync(deadline.Token);
+            }
+            async Task Receive(ExperimentalPeerTransferReceiver receiver, byte[] expected)
+            {
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                while (await receiver.ReadAsync(deadline.Token) is { } lease)
+                    using (lease) hash.AppendData(lease.Memory.Span);
+                Assert.Equal(SHA256.HashData(expected), hash.GetHashAndReset());
+                await receiver.CompleteAsync(deadline.Token);
+            }
+            await Task.WhenAll(Send(leftSender, left, a.MaximumSendChunkBytes), Send(rightSender, right, b.MaximumSendChunkBytes),
+                Receive(leftReceiver, right), Receive(rightReceiver, left)).WaitAsync(deadline.Token);
+            var outcomes = await Task.WhenAll(leftSender.WaitForOutcomeAsync(deadline.Token), rightSender.WaitForOutcomeAsync(deadline.Token),
+                leftReceiver.WaitForOutcomeAsync(deadline.Token), rightReceiver.WaitForOutcomeAsync(deadline.Token));
+            Assert.All(outcomes, outcome => Assert.Equal(ExperimentalPeerTransferOutcome.Completed, outcome));
+        }
+    }
+
+    [Fact]
+    public async Task Cancelling_one_direction_does_not_stop_credit_stalled_opposite_direction()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        var ao = a.OpenAsync(new byte[] { 1 }, 5, deadline.Token);
+        var bo = b.OpenAsync(new byte[] { 2 }, 5, deadline.Token);
+        await Task.WhenAll(ao, bo);
+        var ar = await a.AcceptTransferAsync(deadline.Token);
+        var br = await b.AcceptTransferAsync(deadline.Token);
+        var sender = await ao; var cancelled = await bo;
+        for (int i = 0; i < 4; i++) await sender.SendAsync(new byte[] { (byte)i }, deadline.Token);
+        Task stalled = sender.SendAsync(new byte[] { 4 }, deadline.Token);
+        Assert.False(stalled.IsCompleted);
+        cancelled.Cancel();
+        Assert.Equal(ExperimentalPeerTransferOutcome.Cancelled, await cancelled.WaitForOutcomeAsync(deadline.Token));
+        Assert.Equal(ExperimentalPeerTransferOutcome.Cancelled, await ar.WaitForOutcomeAsync(deadline.Token));
+        Assert.False(stalled.IsCompleted);
+        for (int i = 0; i < 5; i++)
+            using (var lease = (await br.ReadAsync(deadline.Token))!) Assert.Equal(i, lease.Memory.Span[0]);
+        await stalled.WaitAsync(deadline.Token);
+        await sender.FinishAsync(deadline.Token);
+        Assert.Null(await br.ReadAsync(deadline.Token));
+        await br.CompleteAsync(deadline.Token);
+        Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await sender.WaitForOutcomeAsync(deadline.Token));
+        Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await br.WaitForOutcomeAsync(deadline.Token));
+    }
+
+    [Fact]
+    public async Task Disposing_drains_both_concurrent_approval_callbacks()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        int enteredCount = 0, cancelledCount = 0;
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        async ValueTask<bool> Approve(ReadOnlyMemory<byte> _, int __, CancellationToken token)
+        {
+            using var registration = token.Register(() => { if (Interlocked.Increment(ref cancelledCount) == 2) cancelled.TrySetResult(true); });
+            if (Interlocked.Increment(ref enteredCount) == 2) entered.TrySetResult(true);
+            await release.Task;
+            return true;
+        }
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), Approve, deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        Task<ExperimentalPeerTransferSender> first = a.OpenAsync(new byte[] { 1 }, 0, deadline.Token);
+        Task<ExperimentalPeerTransferSender> second = a.OpenAsync(new byte[] { 2 }, 0, deadline.Token);
+        await entered.Task.WaitAsync(deadline.Token);
+        Task disposal = b.DisposeAsync().AsTask();
+        try
+        {
+            await cancelled.Task.WaitAsync(deadline.Token);
+            Assert.False(disposal.IsCompleted);
+            Assert.IsType<IOException>(await Record.ExceptionAsync(() => first.WaitAsync(deadline.Token)));
+            Assert.IsType<IOException>(await Record.ExceptionAsync(() => second.WaitAsync(deadline.Token)));
+        }
+        finally { release.TrySetResult(true); }
+        await disposal.WaitAsync(deadline.Token);
+    }
+
+    [Fact]
+    public async Task Controls_and_opposite_transfer_progress_when_one_transfer_exhausts_credit()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        var ao = a.OpenAsync(new byte[] { 1 }, 5, deadline.Token);
+        var bo = b.OpenAsync(new byte[] { 2 }, 1, deadline.Token);
+        await Task.WhenAll(ao, bo);
+        var ar = await a.AcceptTransferAsync(deadline.Token);
+        var br = await b.AcceptTransferAsync(deadline.Token);
+        var blockedSender = await ao; var otherSender = await bo;
+        for (int i = 0; i < 4; i++) await blockedSender.SendAsync(new byte[] { 1 }, deadline.Token);
+        Task blocked = blockedSender.SendAsync(new byte[] { 1 }, deadline.Token);
+        Assert.False(blocked.IsCompleted);
+        await Task.WhenAll(a.SendControlAsync(new byte[] { 7 }, deadline.Token), b.SendControlAsync(new byte[] { 8 }, deadline.Token), otherSender.SendAsync(new byte[] { 9 }, deadline.Token));
+        Assert.Equal(7, (await b.ReadControlAsync(deadline.Token)).Span[0]);
+        Assert.Equal(8, (await a.ReadControlAsync(deadline.Token)).Span[0]);
+        using (var received = (await ar.ReadAsync(deadline.Token))!) Assert.Equal(9, received.Memory.Span[0]);
+        await otherSender.FinishAsync(deadline.Token);
+        Assert.Null(await ar.ReadAsync(deadline.Token));
+        await ar.CompleteAsync(deadline.Token);
+        Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await otherSender.WaitForOutcomeAsync(deadline.Token));
+        Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await ar.WaitForOutcomeAsync(deadline.Token));
+        Assert.False(blocked.IsCompleted);
+        br.Cancel();
+        Assert.Equal(ExperimentalPeerTransferOutcome.Cancelled, await blockedSender.WaitForOutcomeAsync(deadline.Token));
+        Assert.Equal(ExperimentalPeerTransferOutcome.Cancelled, await br.WaitForOutcomeAsync(deadline.Token));
+        Assert.NotNull(await Record.ExceptionAsync(() => blocked.WaitAsync(deadline.Token)));
+    }
+
+    [Fact]
+    public async Task Transfer_and_control_only_sessions_fail_negotiation_without_downgrade()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var transfer = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var control = ExperimentalPeerControlSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), cancellationToken: deadline.Token);
+        Assert.NotNull(await Record.ExceptionAsync(() => Task.WhenAll(transfer, control).WaitAsync(deadline.Token)));
+        Assert.False(transfer.IsCompletedSuccessfully);
+        Assert.False(control.IsCompletedSuccessfully);
+        Assert.False(deadline.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task Two_unaccepted_offers_are_bounded_and_cancelled_notification_does_not_hide_the_other()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        var first = await a.OpenAsync(new byte[] { 1 }, 0, deadline.Token);
+        var second = await a.OpenAsync(new byte[] { 2 }, 0, deadline.Token);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => a.OpenAsync(new byte[] { 3 }, 0, deadline.Token));
+        second.Cancel();
+        Assert.Equal(ExperimentalPeerTransferOutcome.Cancelled, await second.WaitForOutcomeAsync(deadline.Token));
+        var accepted = await b.AcceptTransferAsync(deadline.Token);
+        Assert.Equal(new byte[] { 1 }, accepted.Metadata.ToArray());
+        await first.FinishAsync(deadline.Token);
+        Assert.Null(await accepted.ReadAsync(deadline.Token));
+        await accepted.CompleteAsync(deadline.Token);
+        Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await first.WaitForOutcomeAsync(deadline.Token));
+        Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await accepted.WaitForOutcomeAsync(deadline.Token));
+        var third = await a.OpenAsync(new byte[] { 3 }, 0, deadline.Token);
+        var thirdReceiver = await b.AcceptTransferAsync(deadline.Token);
+        Assert.Equal(new byte[] { 3 }, thirdReceiver.Metadata.ToArray());
+        third.Cancel();
+        await third.WaitForOutcomeAsync(deadline.Token);
+        await thirdReceiver.WaitForOutcomeAsync(deadline.Token);
+    }
+
+    [Fact]
+    public async Task Competing_accept_waiters_do_not_lose_queued_offers_during_retirement()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        for (int i = 0; i < 30; i++)
+        {
+            var first = await a.OpenAsync(new byte[] { 1 }, 0, deadline.Token);
+            var second = await a.OpenAsync(new byte[] { 2 }, 0, deadline.Token);
+            using CancellationTokenSource cancelWaiters = new();
+            var accept1 = b.AcceptTransferAsync(cancelWaiters.Token).AsTask();
+            var accept2 = b.AcceptTransferAsync(cancelWaiters.Token).AsTask();
+            second.Cancel();
+            await second.WaitForOutcomeAsync(deadline.Token);
+            var accepted = await Task.WhenAny(accept1, accept2).WaitAsync(deadline.Token);
+            var receiver = await accepted;
+            if (receiver.Metadata.Span[0] == 2)
+            {
+                accepted = accepted == accept1 ? accept2 : accept1;
+                receiver = await accepted.WaitAsync(deadline.Token);
+            }
+            Assert.Equal(new byte[] { 1 }, receiver.Metadata.ToArray());
+            first.Cancel();
+            await first.WaitForOutcomeAsync(deadline.Token);
+            await receiver.WaitForOutcomeAsync(deadline.Token);
+            cancelWaiters.Cancel();
+            await Record.ExceptionAsync(() => Task.WhenAll(accept1, accept2));
+        }
+    }
+
+    [Fact]
+    public async Task Out_of_order_retirement_keeps_the_sequence_window_bounded_until_gap_closes()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        var first = await a.OpenAsync(new byte[] { 1 }, 0, deadline.Token);
+        var firstReceiver = await b.AcceptTransferAsync(deadline.Token);
+        var second = await a.OpenAsync(new byte[] { 2 }, 0, deadline.Token);
+        var secondReceiver = await b.AcceptTransferAsync(deadline.Token);
+        second.Cancel();
+        await second.WaitForOutcomeAsync(deadline.Token);
+        await secondReceiver.WaitForOutcomeAsync(deadline.Token);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => a.OpenAsync(new byte[] { 3 }, 0, deadline.Token));
+        first.Cancel();
+        await first.WaitForOutcomeAsync(deadline.Token);
+        await firstReceiver.WaitForOutcomeAsync(deadline.Token);
+        var third = await a.OpenAsync(new byte[] { 3 }, 0, deadline.Token);
+        var thirdReceiver = await b.AcceptTransferAsync(deadline.Token);
+        third.Cancel();
+        await third.WaitForOutcomeAsync(deadline.Token);
+        await thirdReceiver.WaitForOutcomeAsync(deadline.Token);
+    }
+
+    [Fact]
+    public async Task Hostile_out_of_order_open_fails_all_active_transfers()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        var ao = a.OpenAsync(new byte[] { 1 }, 0, deadline.Token);
+        var bo = b.OpenAsync(new byte[] { 2 }, 0, deadline.Token);
+        await Task.WhenAll(ao, bo);
+        var ar = await a.AcceptTransferAsync(deadline.Token);
+        var br = await b.AcceptTransferAsync(deadline.Token);
+        var skipped = new PeerTransferV2Id(a.ConnectionId, PeerTransferV2Origin.Initiator, 3);
+        await PeerTransferV2Wire.WriteAsync(pair.A, new(PeerTransferV2FrameKind.Open, skipped, new byte[] { 1 }), 8192, deadline.Token);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => br.WaitForOutcomeAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => bo.Result.WaitForOutcomeAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => ao.Result.WaitForOutcomeAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => ar.WaitForOutcomeAsync(deadline.Token)));
+    }
+
+    [Fact]
+    public async Task Replayed_frame_on_one_of_two_active_transfers_fails_both()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        var first = await a.OpenAsync(new byte[] { 1 }, 0, deadline.Token);
+        var firstReceiver = await b.AcceptTransferAsync(deadline.Token);
+        first.Cancel();
+        await first.WaitForOutcomeAsync(deadline.Token);
+        await firstReceiver.WaitForOutcomeAsync(deadline.Token);
+        var second = await a.OpenAsync(new byte[] { 2 }, 0, deadline.Token);
+        var opposite = await b.OpenAsync(new byte[] { 3 }, 0, deadline.Token);
+        var secondReceiver = await b.AcceptTransferAsync(deadline.Token);
+        var oppositeReceiver = await a.AcceptTransferAsync(deadline.Token);
+        var replay = new PeerTransferV2Id(a.ConnectionId, PeerTransferV2Origin.Initiator, 1);
+        await PeerTransferV2Wire.WriteAsync(pair.A, new(PeerTransferV2FrameKind.Data, replay, new byte[] { 1 }), 8192, deadline.Token);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => secondReceiver.WaitForOutcomeAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => opposite.WaitForOutcomeAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => second.WaitForOutcomeAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => oppositeReceiver.WaitForOutcomeAsync(deadline.Token)));
+    }
+
+    [Fact]
     public async Task Public_transfer_512k_is_bounded_verified_and_sequential()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
@@ -421,8 +729,26 @@ public sealed class ExperimentalPeerControlSessionTests
         await sender.WaitForOutcomeAsync(deadline.Token);
         await receiver.WaitForOutcomeAsync(deadline.Token);
         Assert.Equal(42, lease.Memory.Span[0]);
-        Assert.NotNull(await Record.ExceptionAsync(() => a.OpenAsync(ReadOnlyMemory<byte>.Empty, 1, deadline.Token)));
-        lease.Dispose();
+        var second = await a.OpenAsync(ReadOnlyMemory<byte>.Empty, 1, deadline.Token);
+        var secondReceiver = await b.AcceptTransferAsync(deadline.Token);
+        try
+        {
+            Assert.IsType<IOException>(await Record.ExceptionAsync(() => a.OpenAsync(ReadOnlyMemory<byte>.Empty, 1, deadline.Token)));
+            await second.SendAsync(new byte[] { 43 }, deadline.Token);
+            using (var secondLease = (await secondReceiver.ReadAsync(deadline.Token))!) Assert.Equal(43, secondLease.Memory.Span[0]);
+            await second.FinishAsync(deadline.Token);
+            Assert.Null(await secondReceiver.ReadAsync(deadline.Token));
+            await secondReceiver.CompleteAsync(deadline.Token);
+            Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await second.WaitForOutcomeAsync(deadline.Token));
+            Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await secondReceiver.WaitForOutcomeAsync(deadline.Token));
+            lease.Dispose();
+            var third = await a.OpenAsync(ReadOnlyMemory<byte>.Empty, 0, deadline.Token);
+            var thirdReceiver = await b.AcceptTransferAsync(deadline.Token);
+            third.Cancel();
+            Assert.Equal(ExperimentalPeerTransferOutcome.Cancelled, await third.WaitForOutcomeAsync(deadline.Token));
+            Assert.Equal(ExperimentalPeerTransferOutcome.Cancelled, await thirdReceiver.WaitForOutcomeAsync(deadline.Token));
+        }
+        finally { lease.Dispose(); }
     }
 
     [Fact]

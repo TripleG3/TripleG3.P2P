@@ -13,6 +13,7 @@ internal sealed class PeerTransferV2OutboundDispatcher : IAsyncDisposable
     private readonly int maxFrames;
     private readonly long maxBytes;
     private readonly int maxPayload;
+    private readonly Func<PeerTransferV2Frame, CancellationToken, ValueTask>? afterFrameWrite;
     private readonly Channel<Item> queue = Channel.CreateUnbounded<Item>(new UnboundedChannelOptions
     {
         SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false
@@ -28,7 +29,8 @@ internal sealed class PeerTransferV2OutboundDispatcher : IAsyncDisposable
     // Unexpected termination must cause the enclosing session to close its read side and transfers.
     internal Task<Exception?> Completion => completion.Task;
 
-    internal PeerTransferV2OutboundDispatcher(Stream stream, int maxFrames, long maxBytes, int maxPayload)
+    internal PeerTransferV2OutboundDispatcher(Stream stream, int maxFrames, long maxBytes, int maxPayload,
+        Func<PeerTransferV2Frame, CancellationToken, ValueTask>? afterFrameWrite = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         if (!stream.CanWrite) throw new ArgumentException("A writable stream is required.", nameof(stream));
@@ -39,6 +41,7 @@ internal sealed class PeerTransferV2OutboundDispatcher : IAsyncDisposable
         this.maxFrames = maxFrames;
         this.maxBytes = maxBytes;
         this.maxPayload = maxPayload;
+        this.afterFrameWrite = afterFrameWrite;
         writer = WriteLoopAsync();
     }
 
@@ -79,6 +82,7 @@ internal sealed class PeerTransferV2OutboundDispatcher : IAsyncDisposable
             {
                 current = item;
                 await PeerTransferV2Wire.WriteAsync(stream, item.Frame, maxPayload, shutdown.Token).ConfigureAwait(false);
+                if (afterFrameWrite is not null) await afterFrameWrite(item.Frame, shutdown.Token).ConfigureAwait(false);
                 lock (gate)
                 {
                     if (closed) throw new OperationCanceledException("The v2 dispatcher closed during a write.");
