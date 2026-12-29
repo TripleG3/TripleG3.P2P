@@ -19,6 +19,7 @@
     <PackageReference Include="Microsoft.Data.SqlClient" />
     <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <None Include="LeaseSchema.sql" Pack="true" PackagePath="contentFiles\any\any" />
+    <None Include="DeliverySchema.sql" Pack="true" PackagePath="contentFiles\any\any" />
     <None Include="USAGE.md" Pack="true" PackagePath="" />
   </ItemGroup>
 </Project>

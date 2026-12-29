@@ -28,7 +28,9 @@ public sealed class SqlServerHostAuthority : IConnectedDeviceHostAuthority
         try { builder = new SqlConnectionStringBuilder(connectionString); }
         catch (ArgumentException) { throw new ArgumentException("Invalid SQL connection configuration.", nameof(connectionString)); }
         if (builder.ConnectTimeout is < 1 or > 540) throw new ArgumentException("A bounded SQL connection timeout is required.", nameof(connectionString));
-        this.connectionString = connectionString;
+        // Authority transactions must commit independently of an ambient TransactionScope.
+        builder.Enlist = false;
+        this.connectionString = builder.ConnectionString;
         this.timeProvider = timeProvider;
         durationSeconds = (int)leaseDuration.TotalSeconds;
         this.commandTimeoutSeconds = commandTimeoutSeconds;

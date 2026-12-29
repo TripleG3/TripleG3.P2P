@@ -10,7 +10,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($packagePath)
 try {
     $names = @($archive.Entries | ForEach-Object FullName)
-    foreach ($required in @('lib/net10.0/TripleG3.P2P.SqlServer.dll', 'contentFiles/any/any/LeaseSchema.sql', 'USAGE.md')) {
+    foreach ($required in @('lib/net10.0/TripleG3.P2P.SqlServer.dll', 'contentFiles/any/any/LeaseSchema.sql', 'contentFiles/any/any/DeliverySchema.sql', 'USAGE.md')) {
         if ($required -notin $names) { throw "Missing package entry: $required" }
     }
     $entries = @($archive.Entries | Where-Object FullName -Like '*.nuspec')
