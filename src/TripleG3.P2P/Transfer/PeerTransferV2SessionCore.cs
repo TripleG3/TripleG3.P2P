@@ -84,16 +84,18 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         }
     }
 
-    // Session controls are transport-neutral opaque application messages. Capacity is fixed;
-    // overflow fails the connection rather than blocking the single frame reader.
+    // Session controls are opaque. Cancellation is honored before admission only; after admission
+    // the write cannot be retracted and completion means local stream write, not remote delivery.
+    // Receive-queue overflow fails the connection rather than blocking the single frame reader.
     internal async Task SendControlAsync(ReadOnlyMemory<byte> payload, CancellationToken token)
     {
-        if (payload.IsEmpty || payload.Length > 4096) throw new ArgumentException("Control payload must contain 1-4096 bytes.", nameof(payload));
+        if (payload.IsEmpty || payload.Length > negotiated.RemoteControlBytes) throw new ArgumentException("Control payload exceeds the negotiated peer limit.", nameof(payload));
         token.ThrowIfCancellationRequested();
         Task written;
         lock (gate)
         {
             EnsureOpen();
+            token.ThrowIfCancellationRequested();
             if (sentControlSequence == ulong.MaxValue) { StopLocked(); throw new InvalidOperationException("Control sequence exhausted."); }
             var id = new PeerTransferV2Id(negotiated.State.Epoch, localOrigin, ++sentControlSequence);
             written = SendLocked(new(PeerTransferV2FrameKind.SessionControl, id, payload));
@@ -131,7 +133,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         {
             PeerTransferV2Origin remoteOrigin = localOrigin == PeerTransferV2Origin.Initiator ? PeerTransferV2Origin.Acceptor : PeerTransferV2Origin.Initiator;
             if (frame.Id.Epoch != negotiated.State.Epoch || frame.Id.Origin != remoteOrigin || receivedControlSequence == ulong.MaxValue ||
-                frame.Id.Sequence != receivedControlSequence + 1 || frame.Payload.IsEmpty || frame.Payload.Length > 4096)
+                frame.Id.Sequence != receivedControlSequence + 1 || frame.Payload.IsEmpty || frame.Payload.Length > options.ReceiveControlBytes)
                 throw new InvalidDataException("Invalid session control frame.");
             if (!controls.Writer.TryWrite(new ControlMessage(frame.Payload.ToArray()))) throw new InvalidDataException("Session control queue overflow.");
             receivedControlSequence++;

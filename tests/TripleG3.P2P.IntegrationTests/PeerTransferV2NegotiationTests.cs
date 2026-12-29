@@ -19,8 +19,10 @@ public sealed class PeerTransferV2NegotiationTests
         Guid session = Guid.NewGuid();
         var aAuth = new Authorizer(true);
         var bAuth = new Authorizer(true);
-        Task<PeerTransferV2Negotiated> a = PeerTransferV2Negotiation.NegotiateAsync(pair.ClientTls, Options(session, "a", "b", aAuth, 4, 128, 1024), true, deadline.Token);
-        Task<PeerTransferV2Negotiated> b = PeerTransferV2Negotiation.NegotiateAsync(pair.ServerTls, Options(session, "b", "a", bAuth, 2, 64, 256), false, deadline.Token);
+        var aOptions = Options(session, "a", "b", aAuth, 4, 128, 1024) with { ReceiveControlBytes = 127, CertificateAuthorizer = (_, cert, _) => ValueTask.FromResult(cert.Span.SequenceEqual(pair.ClientTls.RemoteCertificate!.GetRawCertData())) };
+        var bOptions = Options(session, "b", "a", bAuth, 2, 64, 256) with { ReceiveControlBytes = 31, CertificateAuthorizer = (_, cert, _) => ValueTask.FromResult(cert.Span.SequenceEqual(pair.ServerTls.RemoteCertificate!.GetRawCertData())) };
+        Task<PeerTransferV2Negotiated> a = PeerTransferV2Negotiation.NegotiateAsync(pair.ClientTls, aOptions, true, deadline.Token);
+        Task<PeerTransferV2Negotiated> b = PeerTransferV2Negotiation.NegotiateAsync(pair.ServerTls, bOptions, false, deadline.Token);
         await Task.WhenAll(a, b);
         var aResult = await a;
         var bResult = await b;
@@ -28,6 +30,8 @@ public sealed class PeerTransferV2NegotiationTests
         Assert.Equal(2, aResult.RemoteCredits);
         Assert.Equal(128, bResult.RemoteFrameBytes);
         Assert.Equal(256, aResult.RemoteBudgetBytes);
+        Assert.Equal(31, aResult.RemoteControlBytes);
+        Assert.Equal(127, bResult.RemoteControlBytes);
         Assert.Equal("b", aAuth.Hello!.SenderDeviceId);
         Assert.Equal("a", bAuth.Hello!.SenderDeviceId);
         Assert.True(aResult.State.TryReserveLocal(out var id));
@@ -204,6 +208,26 @@ public sealed class PeerTransferV2NegotiationTests
         Assert.Null(auth.Hello);
     }
 
+    [Theory]
+    [InlineData(0, 4096)]
+    [InlineData(2, 4096)]
+    [InlineData(1, 0)]
+    [InlineData(1, 4097)]
+    public async Task Invalid_control_capability_and_limits_fail_closed(int capability, int limit)
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await TlsPair.CreateAsync(deadline.Token);
+        Guid session = Guid.NewGuid();
+        var auth = new Authorizer(true);
+        Task<PeerTransferV2Negotiated> server = PeerTransferV2Negotiation.NegotiateAsync(pair.ServerTls, Options(session, "b", "a", auth), false, deadline.Token);
+        byte[] hello = CreateHello(session);
+        BinaryPrimitives.WriteInt32LittleEndian(hello.AsSpan(60), capability);
+        BinaryPrimitives.WriteInt32LittleEndian(hello.AsSpan(64), limit);
+        await PeerTransferV2Wire.WriteAsync(pair.ClientTls, new(PeerTransferV2FrameKind.Hello, default, hello), 8192, deadline.Token);
+        await Assert.ThrowsAsync<InvalidDataException>(() => server.WaitAsync(deadline.Token));
+        Assert.Null(auth.Hello);
+    }
+
     [Fact]
     public async Task Handshake_rejects_non_tls_and_cancellation_disposes_owned_tls()
     {
@@ -281,6 +305,7 @@ public sealed class PeerTransferV2NegotiationTests
         {
             writer.Write(session.ToByteArray()); writer.Write(2); writer.Write(Guid.NewGuid().ToByteArray());
             writer.Write(2); writer.Write(4); writer.Write(2); writer.Write(64); writer.Write((long)256);
+            writer.Write((uint)1); writer.Write(4096);
             foreach (string text in new[] { "a", "b", "grant" })
             {
                 byte[] bytes = System.Text.Encoding.UTF8.GetBytes(text);
