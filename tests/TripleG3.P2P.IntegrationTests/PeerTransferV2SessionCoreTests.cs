@@ -339,9 +339,77 @@ public sealed class PeerTransferV2SessionCoreTests
         Assert.NotNull(await Record.ExceptionAsync(() => blocked.WaitAsync(deadline.Token)));
     }
 
+    [Theory]
+    [InlineData(3)]
+    [InlineData(10)]
+    public async Task Partial_tls_record_write_closes_both_sessions_and_pending_operations(int failAfter)
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token, injectFault: true);
+        var sender = await pair.A.OpenAsync(deadline.Token);
+        var receiver = await pair.B.AcceptAsync(deadline.Token);
+        Task<PeerTransferV2CreditReceiveQueue.Lease?> read = receiver.ReadAsync(deadline.Token).AsTask();
+        pair.ArmWriteFault(failAfter);
+        Task sending = sender.SendAsync(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, deadline.Token);
+        await pair.WaitForPartialWriteAsync(deadline.Token);
+        Task waiting = sender.SendAsync(new byte[] { 9 }, deadline.Token);
+        Assert.False(waiting.IsCompleted);
+        pair.TriggerDisconnect();
+        Assert.NotNull(await Record.ExceptionAsync(() => sending.WaitAsync(deadline.Token)));
+        Assert.NotNull(await Record.ExceptionAsync(() => waiting.WaitAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => sender.WaitRetiredAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => receiver.WaitRetiredAsync(deadline.Token)));
+        Assert.NotNull(await Record.ExceptionAsync(() => read.WaitAsync(deadline.Token)));
+        Assert.Equal(failAfter, pair.BytesBeforeFault);
+    }
+
     private sealed class Allow : IPeerTransferSessionAuthorizer
     {
         public ValueTask<PeerTransferSessionAuthorization> AuthorizeAsync(PeerTransferSessionHello hello, CancellationToken cancellationToken) => ValueTask.FromResult(PeerTransferSessionAuthorization.Allow());
+    }
+
+    private sealed class FaultingNetworkStream(TcpClient client) : Stream
+    {
+        private readonly NetworkStream inner = client.GetStream();
+        private readonly TaskCompletionSource<bool> trigger = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int remaining = -1;
+        internal TaskCompletionSource<bool> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int BytesBeforeFault { get; private set; }
+        internal void Arm(int count) => Volatile.Write(ref remaining, count);
+        internal void Trigger() => trigger.TrySetResult(true);
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => inner.CanWrite;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => inner.ReadAsync(buffer, cancellationToken);
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int limit = Volatile.Read(ref remaining);
+            if (limit < 0) { await inner.WriteAsync(buffer, cancellationToken); return; }
+            int count = Math.Min(limit, buffer.Length);
+            if (count != 0)
+            {
+                await inner.WriteAsync(buffer[..count], cancellationToken);
+                BytesBeforeFault += count;
+                Volatile.Write(ref remaining, limit - count);
+            }
+            if (count < buffer.Length || limit == count)
+            {
+                Entered.TrySetResult(true);
+                await trigger.Task.WaitAsync(cancellationToken);
+                client.Client.LingerState = new LingerOption(true, 0);
+                client.Client.Dispose();
+                throw new IOException("Injected partial TLS transport write.");
+            }
+        }
+        public override void Flush() => inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+        protected override void Dispose(bool disposing) { if (disposing) { trigger.TrySetResult(true); inner.Dispose(); } base.Dispose(disposing); }
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     private sealed class Pair : IAsyncDisposable
@@ -350,11 +418,12 @@ public sealed class PeerTransferV2SessionCoreTests
         private readonly TcpClient client, server;
         private readonly X509Certificate2 cert;
         private readonly SslStream aStream;
+        private readonly FaultingNetworkStream? fault;
         internal PeerTransferV2SessionCore A { get; }
         internal PeerTransferV2SessionCore B { get; }
-        private Pair(TcpListener listener, TcpClient client, TcpClient server, X509Certificate2 cert, SslStream aStream, PeerTransferV2SessionCore a, PeerTransferV2SessionCore b)
-        { this.listener = listener; this.client = client; this.server = server; this.cert = cert; this.aStream = aStream; A = a; B = b; }
-        internal static async Task<Pair> CreateAsync(CancellationToken token)
+        private Pair(TcpListener listener, TcpClient client, TcpClient server, X509Certificate2 cert, SslStream aStream, FaultingNetworkStream? fault, PeerTransferV2SessionCore a, PeerTransferV2SessionCore b)
+        { this.listener = listener; this.client = client; this.server = server; this.cert = cert; this.aStream = aStream; this.fault = fault; A = a; B = b; }
+        internal static async Task<Pair> CreateAsync(CancellationToken token, bool injectFault = false)
         {
             using RSA key = RSA.Create(2048);
             var request = new CertificateRequest("CN=fixture", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -363,7 +432,8 @@ public sealed class PeerTransferV2SessionCoreTests
             var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
             var client = new TcpClient(); await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, token);
             var server = await listener.AcceptTcpClientAsync(token);
-            var a = new SslStream(client.GetStream(), false, (_, _, _, _) => true);
+            var fault = injectFault ? new FaultingNetworkStream(client) : null;
+            var a = new SslStream(fault ?? (Stream)client.GetStream(), false, (_, _, _, _) => true);
             var b = new SslStream(server.GetStream(), false, (_, _, _, _) => true);
             await Task.WhenAll(a.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "fixture", ClientCertificates = new X509CertificateCollection { cert } }, token), b.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert, ClientCertificateRequired = true }, token));
             Guid id = Guid.NewGuid();
@@ -371,8 +441,12 @@ public sealed class PeerTransferV2SessionCoreTests
             var at = PeerTransferV2SessionCore.CreateAsync(a, Options("a", "b"), true, token);
             var bt = PeerTransferV2SessionCore.CreateAsync(b, Options("b", "a"), false, token);
             await Task.WhenAll(at, bt);
-            return new(listener, client, server, cert, a, await at, await bt);
+            return new(listener, client, server, cert, a, fault, await at, await bt);
         }
+        internal void ArmWriteFault(int bytes) => fault!.Arm(bytes);
+        internal Task WaitForPartialWriteAsync(CancellationToken token) => fault!.Entered.Task.WaitAsync(token);
+        internal void TriggerDisconnect() => fault!.Trigger();
+        internal int BytesBeforeFault => fault!.BytesBeforeFault;
         internal async Task SendRawAAsync(PeerTransferV2Frame frame, CancellationToken token) =>
             await PeerTransferV2Wire.WriteAsync(aStream, frame, 8192, token);
         internal async Task SendPartialPayloadAndDisconnectAsync(PeerTransferV2Id id, CancellationToken token)
