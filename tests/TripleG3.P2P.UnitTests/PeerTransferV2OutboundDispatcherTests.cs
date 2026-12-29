@@ -99,6 +99,55 @@ public sealed class PeerTransferV2OutboundDispatcherTests
         await Task.WhenAll(results).WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Theory]
+    [InlineData(10)]
+    [InlineData(38)]
+    public async Task Partial_header_or_payload_write_failure_fails_pending_work(int failAfter)
+    {
+        using var stream = new PartialFailureStream(failAfter);
+        await using var dispatcher = new PeerTransferV2OutboundDispatcher(stream, 4, 256, 32);
+        Assert.True(dispatcher.TryEnqueue(Frame(PeerTransferV2FrameKind.Data, 1, 2, 3, 4), out var first));
+        await stream.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(dispatcher.TryEnqueue(Frame(PeerTransferV2FrameKind.Fence), out var second));
+        stream.Resume();
+        await Assert.ThrowsAsync<IOException>(() => first.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<IOException>(() => second.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(failAfter, stream.BytesWritten);
+        Assert.IsType<IOException>(await dispatcher.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    private sealed class PartialFailureStream(int limit) : Stream
+    {
+        private readonly TaskCompletionSource<bool> resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<bool> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int BytesWritten { get; private set; }
+        internal void Resume() => resume.TrySetResult(true);
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Entered.TrySetResult(true);
+            await resume.Task.WaitAsync(cancellationToken);
+            int remaining = limit - BytesWritten;
+            if (buffer.Length > remaining)
+            {
+                BytesWritten += remaining;
+                throw new IOException("Injected partial write failure.");
+            }
+            BytesWritten += buffer.Length;
+        }
+        protected override void Dispose(bool disposing) { if (disposing) resume.TrySetResult(true); base.Dispose(disposing); }
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
     private sealed class ControlledStream(bool fail = false) : Stream
     {
         private readonly MemoryStream output = new();

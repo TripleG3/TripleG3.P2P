@@ -147,6 +147,8 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     private void OutcomeLocked(Transfer t, PeerTransferV2FrameKind kind)
     {
         t.sequence.Apply(kind, true); t.receive!.Complete(); negotiated.State.MarkTerminal(t.Id);
+        if (kind != PeerTransferV2FrameKind.TransferCompleted)
+            t.senderDone.TrySetException(new OperationCanceledException("Transfer ended before sender completion."));
         SendLocked(new(kind, t.Id, ReadOnlyMemory<byte>.Empty));
     }
     private void FenceLocked(Transfer t)
