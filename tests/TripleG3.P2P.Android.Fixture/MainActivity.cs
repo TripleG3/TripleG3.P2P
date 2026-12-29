@@ -1,5 +1,6 @@
 using Android.App;
 using Android.OS;
+using Android.Content.PM;
 using Android.Widget;
 using Android.Util;
 
@@ -8,13 +9,30 @@ namespace TripleG3.P2P.AndroidFixture;
 [Activity(Name = "com.tripleg3.p2p.synthetic.MainActivity", Label = "P2P Synthetic Fixture", MainLauncher = true, Exported = true)]
 public sealed class MainActivity : Activity
 {
+    private const string LocalNetworkPermission = "android.permission.ACCESS_LOCAL_NETWORK";
+    private const int PermissionRequest = 191;
     private TextView? label;
     protected override void OnCreate(Bundle? state)
     {
         base.OnCreate(state);
-        label = new TextView(this) { Text = "Synthetic P2P test running. No accounts or personal data." };
+        label = new TextView(this) { Text = "Synthetic P2P test. Local network access is needed for the approved peer check." };
         SetContentView(label);
-        _ = RunAsync();
+        if (OperatingSystem.IsAndroidVersionAtLeast(37) && CheckSelfPermission(LocalNetworkPermission) != Permission.Granted)
+            RequestPermissions([LocalNetworkPermission], PermissionRequest);
+        else
+            _ = RunAsync();
+    }
+
+    public override void OnRequestPermissionsResult(int requestCode, string[] permissions, Permission[] grantResults)
+    {
+        base.OnRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != PermissionRequest) return;
+        if (grantResults.Length == 1 && grantResults[0] == Permission.Granted) _ = RunAsync();
+        else
+        {
+            if (label is not null) label.Text = "Local network permission denied; test not started.";
+            File.WriteAllText(Path.Combine(FilesDir!.AbsolutePath, "result.txt"), "DENIED-LOCAL-NETWORK");
+        }
     }
 
     private async Task RunAsync()

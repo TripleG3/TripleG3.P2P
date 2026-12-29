@@ -15,7 +15,8 @@ if (args.Length == 3)
 }
 using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
 var request = new CertificateRequest("CN=p2p-desktop", key, HashAlgorithmName.SHA256);
-using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+using var certificate = X509CertificateLoader.LoadPkcs12(generated.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.UserKeySet);
 using var listener = new TcpListener(IPAddress.Any, 48173);
 listener.Start();
 Console.WriteLine($"READY {((IPEndPoint)listener.LocalEndpoint).Port} {Convert.ToHexString(SHA256.HashData(certificate.RawData))}");
@@ -51,7 +52,8 @@ static async Task ClientAsync(string host, int port, string pin, CancellationTok
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=p2p-desktop", key, HashAlgorithmName.SHA256);
-        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        using var certificate = X509CertificateLoader.LoadPkcs12(generated.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.UserKeySet);
         using var socket = new TcpClient();
         await socket.ConnectAsync(IPAddress.Parse(host), port, token);
         using var tls = new SslStream(socket.GetStream(), false, (_, remote, _, _) => remote is not null && CryptographicOperations.FixedTimeEquals(SHA256.HashData(remote.GetRawCertData()), expected));
