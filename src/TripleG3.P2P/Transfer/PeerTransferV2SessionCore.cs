@@ -37,6 +37,8 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         reader = ReadLoop();
     }
 
+    internal Guid ConnectionId => negotiated.State.Epoch;
+
     internal static async Task<PeerTransferV2SessionCore> CreateAsync(SslStream stream, PeerTransferV2NegotiationOptions options, bool initiator, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(options);
