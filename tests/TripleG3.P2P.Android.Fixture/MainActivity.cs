@@ -3,6 +3,8 @@ using Android.OS;
 using Android.Content.PM;
 using Android.Widget;
 using Android.Util;
+using Color = Android.Graphics.Color;
+using Android.Views;
 
 namespace TripleG3.P2P.AndroidFixture;
 
@@ -12,13 +14,34 @@ public sealed class MainActivity : Activity
     private const string LocalNetworkPermission = "android.permission.ACCESS_LOCAL_NETWORK";
     private const int PermissionRequest = 191;
     private TextView? label;
+    private ProgressBar? spinner;
     protected override void OnCreate(Bundle? state)
     {
         base.OnCreate(state);
-        label = new TextView(this) { Text = "Synthetic P2P test. Local network access is needed for the approved peer check." };
-        SetContentView(label);
+        var root = new FrameLayout(this);
+        var background = new ImageView(this);
+        background.SetImageResource(global::TripleG3.P2P.Android.Fixture.Resource.Drawable.alice_background);
+        background.SetScaleType(ImageView.ScaleType.CenterCrop);
+        root.AddView(background, new FrameLayout.LayoutParams(-1, -1));
+        var panel = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        panel.SetGravity(GravityFlags.Center);
+        panel.SetPadding(32, 28, 32, 28);
+        panel.SetBackgroundColor(Color.Rgb(17, 24, 39));
+        label = new TextView(this) { TextSize = 20, Gravity = GravityFlags.Center,
+            Text = "Preparing synthetic P2P test…" };
+        label.SetTextColor(Color.White);
+        label.ContentDescription = "Synthetic P2P test status";
+        spinner = new ProgressBar(this) { Indeterminate = true, ContentDescription = "Test in progress" };
+        panel.AddView(label);
+        panel.AddView(spinner);
+        var panelLayout = new FrameLayout.LayoutParams(-1, -2, GravityFlags.Bottom) { LeftMargin = 24, RightMargin = 24, BottomMargin = 48 };
+        root.AddView(panel, panelLayout);
+        SetContentView(root);
         if (OperatingSystem.IsAndroidVersionAtLeast(37) && CheckSelfPermission(LocalNetworkPermission) != Permission.Granted)
+        {
+            SetStatus("Waiting for local network permission…", false);
             RequestPermissions([LocalNetworkPermission], PermissionRequest);
+        }
         else
             _ = RunAsync();
     }
@@ -30,7 +53,7 @@ public sealed class MainActivity : Activity
         if (grantResults.Length == 1 && grantResults[0] == Permission.Granted) _ = RunAsync();
         else
         {
-            if (label is not null) label.Text = "Local network permission denied; test not started.";
+            SetStatus("Local network permission denied; test not started.", false);
             File.WriteAllText(Path.Combine(FilesDir!.AbsolutePath, "result.txt"), "DENIED-LOCAL-NETWORK");
         }
     }
@@ -39,6 +62,7 @@ public sealed class MainActivity : Activity
     {
         try
         {
+            SetStatus("Running synthetic P2P test…", true);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
             string resultPath = Path.Combine(FilesDir!.AbsolutePath, "result.txt");
             await File.WriteAllTextAsync(resultPath, "RUNNING-2");
@@ -54,13 +78,19 @@ public sealed class MainActivity : Activity
             }
             await File.WriteAllTextAsync(resultPath, host is null ? "PASS-2" : "PASS-PEER");
             Log.Info("P2PSynthetic", "RESULT PASS-2");
-            RunOnUiThread(() => { if (label is not null) label.Text = "Synthetic P2P test PASS-2"; });
+            RunOnUiThread(() => SetStatus(host is null ? "Synthetic P2P test passed" : "Synthetic peer test passed", false));
         }
         catch (Exception error)
         {
             await File.WriteAllTextAsync(Path.Combine(FilesDir!.AbsolutePath, "result.txt"), "FAIL " + error.GetType().Name);
             Log.Error("P2PSynthetic", $"RESULT FAIL {error.GetType().Name}: {error.Message}");
-            RunOnUiThread(() => { if (label is not null) label.Text = "Synthetic P2P test FAILED"; });
+            RunOnUiThread(() => SetStatus("Synthetic P2P test failed", false));
         }
+    }
+
+    private void SetStatus(string message, bool working)
+    {
+        if (label is not null) label.Text = message;
+        if (spinner is not null) spinner.Visibility = working ? ViewStates.Visible : ViewStates.Gone;
     }
 }
