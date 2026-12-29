@@ -11,11 +11,101 @@ namespace TripleG3.P2P.IntegrationTests;
 public sealed class PeerTransferV2SessionCoreTests
 {
     [Fact]
+    public async Task Open_waits_for_explicit_approval_and_metadata_is_copied()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        var observed = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var approval = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var pair = await Pair.CreateAsync(deadline.Token, approve: (_, metadata, _) =>
+        {
+            observed.TrySetResult(metadata.ToArray());
+            return new ValueTask<bool>(approval.Task);
+        });
+        byte[] payload = [1, 2, 3];
+        Task<PeerTransferV2SessionCore.Transfer> open = pair.A.OpenAsync(payload, deadline.Token);
+        byte[] seen = await observed.Task.WaitAsync(deadline.Token);
+        payload[0] = 9;
+        Assert.Equal(new byte[] { 1, 2, 3 }, seen);
+        Assert.False(open.IsCompleted);
+        approval.SetResult(true);
+        var sender = await open.WaitAsync(deadline.Token);
+        var receiver = await pair.B.AcceptAsync(deadline.Token);
+        Assert.Equal(new byte[] { 1, 2, 3 }, receiver.Metadata.ToArray());
+        sender.Cancel();
+        await sender.WaitRetiredAsync(deadline.Token);
+        await receiver.WaitRetiredAsync(deadline.Token);
+    }
+
+    [Fact]
+    public async Task Rejected_transfer_can_be_followed_by_an_approved_transfer()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        int count = 0;
+        await using var pair = await Pair.CreateAsync(deadline.Token, approve: (_, _, _) => ValueTask.FromResult(Interlocked.Increment(ref count) > 1));
+        await Assert.ThrowsAsync<IOException>(() => pair.A.OpenAsync(new byte[] { 1 }, deadline.Token));
+        var accepted = await pair.A.OpenAsync(new byte[] { 2 }, deadline.Token);
+        var inbound = await pair.B.AcceptAsync(deadline.Token);
+        Assert.Equal(new byte[] { 2 }, inbound.Metadata.ToArray());
+        accepted.Cancel();
+        await accepted.WaitRetiredAsync(deadline.Token);
+        await inbound.WaitRetiredAsync(deadline.Token);
+    }
+
+    [Fact]
+    public async Task Dispose_drains_uncooperative_approval_and_observes_late_failure()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        var observed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var approval = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var pair = await Pair.CreateAsync(deadline.Token, approve: (_, _, token) =>
+        {
+            token.Register(() => cancelled.TrySetResult(true));
+            observed.TrySetResult(true);
+            return new ValueTask<bool>(approval.Task);
+        });
+        Task<PeerTransferV2SessionCore.Transfer> open = pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
+        await observed.Task.WaitAsync(deadline.Token);
+        Task disposal = pair.B.DisposeAsync().AsTask();
+        try
+        {
+            await cancelled.Task.WaitAsync(deadline.Token);
+            Assert.False(disposal.IsCompleted);
+            Assert.IsType<IOException>(await Record.ExceptionAsync(() => open.WaitAsync(deadline.Token)));
+        }
+        finally { approval.TrySetException(new InvalidOperationException("Late host failure.")); }
+        await disposal.WaitAsync(deadline.Token);
+        Assert.True(approval.Task.IsFaulted);
+    }
+
+    [Fact]
+    public async Task Approval_callback_failure_closes_the_session()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token, approve: (_, _, _) => ValueTask.FromException<bool>(new InvalidOperationException("Host denied by failure.")));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => pair.A.OpenAsync(new byte[] { 1 }, deadline.Token)));
+    }
+
+    [Fact]
+    public async Task Data_sent_before_host_approval_fails_closed()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        var observed = new TaskCompletionSource<PeerTransferV2Id>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var approval = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var pair = await Pair.CreateAsync(deadline.Token, approve: (id, _, _) => { observed.TrySetResult(id); return new ValueTask<bool>(approval.Task); });
+        Task<PeerTransferV2SessionCore.Transfer> open = pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
+        var id = await observed.Task.WaitAsync(deadline.Token);
+        await pair.SendRawAAsync(new(PeerTransferV2FrameKind.Data, id, new byte[] { 2 }), deadline.Token);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => open.WaitAsync(deadline.Token)));
+        approval.TrySetResult(true);
+    }
+
+    [Fact]
     public async Task Duplicate_acceptance_fails_session_and_pending_transfer()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var outgoing = await pair.A.OpenAsync(deadline.Token);
+        var outgoing = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var incoming = await pair.B.AcceptAsync(deadline.Token);
         await pair.SendRawBAsync(new(PeerTransferV2FrameKind.OpenAccepted, outgoing.Id, ReadOnlyMemory<byte>.Empty), deadline.Token);
         Assert.IsType<IOException>(await Record.ExceptionAsync(() => outgoing.WaitRetiredAsync(deadline.Token)));
@@ -29,7 +119,7 @@ public sealed class PeerTransferV2SessionCoreTests
         await using var pair = await Pair.CreateAsync(deadline.Token);
         for (int i = 0; i < 120; i++)
         {
-            var outgoing = await pair.A.OpenAsync(deadline.Token);
+            var outgoing = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
             var incoming = await pair.B.AcceptAsync(deadline.Token);
             await outgoing.SendAsync(new byte[] { (byte)i }, deadline.Token);
             using var first = (await incoming.ReadAsync(deadline.Token))!;
@@ -54,7 +144,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var outgoing = await pair.A.OpenAsync(deadline.Token);
+        var outgoing = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var incoming = await pair.B.AcceptAsync(deadline.Token);
         Task senderDone = incoming.WaitSenderDoneAsync(deadline.Token);
         await outgoing.SendAsync(new byte[] { 1 }, deadline.Token);
@@ -62,7 +152,7 @@ public sealed class PeerTransferV2SessionCoreTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => senderDone.WaitAsync(deadline.Token));
         Assert.Equal(PeerTransferV2TerminalOutcome.Cancelled, await outgoing.WaitRetiredAsync(deadline.Token));
         Assert.Equal(PeerTransferV2TerminalOutcome.Cancelled, await incoming.WaitRetiredAsync(deadline.Token));
-        var next = await pair.A.OpenAsync(deadline.Token);
+        var next = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var nextIn = await pair.B.AcceptAsync(deadline.Token);
         next.Cancel();
         await next.WaitRetiredAsync(deadline.Token);
@@ -74,10 +164,10 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var cancelled = await pair.A.OpenAsync(deadline.Token);
+        var cancelled = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         cancelled.Cancel();
         await cancelled.WaitRetiredAsync(deadline.Token);
-        var next = await pair.A.OpenAsync(deadline.Token);
+        var next = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var accepted = await pair.B.AcceptAsync(deadline.Token);
         Assert.Equal(next.Id, accepted.Id);
         next.Cancel();
@@ -91,8 +181,8 @@ public sealed class PeerTransferV2SessionCoreTests
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
         using var start = new ManualResetEventSlim(false);
-        Task<PeerTransferV2SessionCore.Transfer> first = Task.Run(async () => { start.Wait(deadline.Token); return await pair.A.OpenAsync(deadline.Token); });
-        Task<PeerTransferV2SessionCore.Transfer> second = Task.Run(async () => { start.Wait(deadline.Token); return await pair.B.OpenAsync(deadline.Token); });
+        Task<PeerTransferV2SessionCore.Transfer> first = Task.Run(async () => { start.Wait(deadline.Token); return await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token); });
+        Task<PeerTransferV2SessionCore.Transfer> second = Task.Run(async () => { start.Wait(deadline.Token); return await pair.B.OpenAsync(new byte[] { 1 }, deadline.Token); });
         start.Set();
         await Record.ExceptionAsync(() => Task.WhenAll(first, second).WaitAsync(deadline.Token));
         Assert.True(first.IsCompleted);
@@ -129,7 +219,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var outgoing = await pair.A.OpenAsync(deadline.Token);
+        var outgoing = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var incoming = await pair.B.AcceptAsync(deadline.Token);
         await outgoing.SendAsync(new byte[] { 1 }, deadline.Token);
         await pair.SendRawAAsync(new(PeerTransferV2FrameKind.Data, outgoing.Id, new byte[] { 2 }), deadline.Token);
@@ -142,7 +232,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var outgoing = await pair.A.OpenAsync(deadline.Token);
+        var outgoing = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var incoming = await pair.B.AcceptAsync(deadline.Token);
         await pair.SendRawAAsync(new(PeerTransferV2FrameKind.Data, outgoing.Id, new byte[33]), deadline.Token);
         Assert.NotNull(await Record.ExceptionAsync(() => incoming.WaitRetiredAsync(deadline.Token)));
@@ -154,7 +244,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var outgoing = await pair.A.OpenAsync(deadline.Token);
+        var outgoing = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var incoming = await pair.B.AcceptAsync(deadline.Token);
         await outgoing.SendAsync(new byte[] { 1 }, deadline.Token);
         Task blocked = outgoing.SendAsync(new byte[] { 2 }, deadline.Token);
@@ -170,7 +260,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var sender = await pair.A.OpenAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var receiver = await pair.B.AcceptAsync(deadline.Token);
         await sender.SendAsync(new byte[] { 3 }, deadline.Token);
         sender.SenderComplete();
@@ -189,7 +279,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var sender = await pair.A.OpenAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var receiver = await pair.B.AcceptAsync(deadline.Token);
         await sender.SendAsync(new byte[] { 7 }, deadline.Token);
         var retained = (await receiver.ReadAsync(deadline.Token))!;
@@ -199,7 +289,7 @@ public sealed class PeerTransferV2SessionCoreTests
         await sender.WaitRetiredAsync(deadline.Token);
         await receiver.WaitRetiredAsync(deadline.Token);
         Assert.Equal((byte)7, retained.Memory.Span[0]);
-        var second = pair.A.OpenAsync(deadline.Token);
+        var second = pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         Assert.NotNull(await Record.ExceptionAsync(() => second.WaitAsync(deadline.Token)));
         retained.Dispose();
     }
@@ -209,7 +299,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var sender = await pair.A.OpenAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var receiver = await pair.B.AcceptAsync(deadline.Token);
         sender.Cancel();
         await sender.WaitRetiredAsync(deadline.Token);
@@ -234,7 +324,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var sender = await pair.A.OpenAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var receiver = await pair.B.AcceptAsync(deadline.Token);
         Task<PeerTransferV2CreditReceiveQueue.Lease?> pending = receiver.ReadAsync(deadline.Token).AsTask();
         await pair.SendPartialPayloadAndDisconnectAsync(sender.Id, deadline.Token);
@@ -247,7 +337,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var sender = await pair.A.OpenAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var receiver = await pair.B.AcceptAsync(deadline.Token);
         Task[] writes = Enumerable.Range(0, 32).Select(i => sender.SendAsync(new byte[] { (byte)i }, deadline.Token)).ToArray();
         HashSet<byte> received = [];
@@ -286,7 +376,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var sender = await pair.A.OpenAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var receiver = await pair.B.AcceptAsync(deadline.Token);
         await sender.SendAsync(new byte[] { 1 }, deadline.Token);
         Task blocked = sender.SendAsync(new byte[] { 2 }, deadline.Token);
@@ -308,7 +398,7 @@ public sealed class PeerTransferV2SessionCoreTests
         await using var pair = await Pair.CreateAsync(deadline.Token);
         for (int i = 0; i < 20; i++)
         {
-            var sender = await pair.A.OpenAsync(deadline.Token);
+            var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
             var receiver = await pair.B.AcceptAsync(deadline.Token);
             Task send = Task.Run(() => sender.SendAsync(new byte[] { 1 }, deadline.Token));
             Task cancel = Task.Run(receiver.Cancel);
@@ -324,7 +414,7 @@ public sealed class PeerTransferV2SessionCoreTests
         for (int iteration = 0; iteration < 5; iteration++)
         {
             await using var pair = await Pair.CreateAsync(deadline.Token);
-            var sender = await pair.A.OpenAsync(deadline.Token);
+            var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
             await pair.B.AcceptAsync(deadline.Token);
             await sender.SendAsync(new byte[] { 1 }, deadline.Token);
             using CancellationTokenSource cancel = new();
@@ -342,7 +432,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var outgoing = await pair.A.OpenAsync(deadline.Token);
+        var outgoing = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         await pair.B.AcceptAsync(deadline.Token);
         await outgoing.SendAsync(new byte[] { 1 }, deadline.Token);
         Task blocked = outgoing.SendAsync(new byte[] { 2 }, deadline.Token);
@@ -358,7 +448,7 @@ public sealed class PeerTransferV2SessionCoreTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         await using var pair = await Pair.CreateAsync(deadline.Token, injectFault: true);
-        var sender = await pair.A.OpenAsync(deadline.Token);
+        var sender = await pair.A.OpenAsync(new byte[] { 1 }, deadline.Token);
         var receiver = await pair.B.AcceptAsync(deadline.Token);
         Task<PeerTransferV2CreditReceiveQueue.Lease?> read = receiver.ReadAsync(deadline.Token).AsTask();
         pair.ArmWriteFault(failAfter);
@@ -392,12 +482,13 @@ public sealed class PeerTransferV2SessionCoreTests
         await using var b = new SslStream(server.GetStream(), false, (_, _, _, _) => true);
         await Task.WhenAll(a.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "fixture", ClientCertificates = new X509CertificateCollection { cert } }, deadline.Token), b.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert, ClientCertificateRequired = true }, deadline.Token));
         Guid session = Guid.NewGuid();
-        PeerTransferV2NegotiationOptions Options(string local, string remote) => new(new PeerTransferSessionOptions(session, local, remote, "grant") { Authorizer = new Allow(), MaximumConcurrentTransfers = 1 }, 1, 1, 32, 32);
-        var creating = PeerTransferV2SessionCore.CreateAsync(a, Options("a", "b"), true, deadline.Token);
+        PeerTransferV2NegotiationOptions Options(string local, string remote) => new(new PeerTransferSessionOptions(session, local, remote, "grant") { Authorizer = new Allow(), MaximumConcurrentTransfers = 1 }, 1, 1, 32, 32)
+        { CertificateAuthorizer = (hello, certificate, _) => ValueTask.FromResult(hello.SenderDeviceId == remote && certificate.Span.SequenceEqual(cert.RawData)) };
+        var creating = PeerTransferV2SessionCore.CreateAsync(a, Options("a", "b"), true, (_, _, _) => ValueTask.FromResult(true), deadline.Token);
         var accepting = PeerTransferV2Negotiation.NegotiateAsync(b, Options("b", "a"), false, deadline.Token);
         await Task.WhenAll(creating, accepting);
         await using var core = await creating;
-        Task<PeerTransferV2SessionCore.Transfer> pending = core.OpenAsync(deadline.Token);
+        Task<PeerTransferV2SessionCore.Transfer> pending = core.OpenAsync(new byte[] { 1 }, deadline.Token);
         var open = await PeerTransferV2Wire.ReadAsync(b, 8192, deadline.Token);
         Assert.Equal(PeerTransferV2FrameKind.Open, open.Kind);
         await PeerTransferV2Wire.WriteAsync(b, new((PeerTransferV2FrameKind)kind, open.Id, ReadOnlyMemory<byte>.Empty), 8192, deadline.Token);
@@ -465,7 +556,7 @@ public sealed class PeerTransferV2SessionCoreTests
         internal PeerTransferV2SessionCore B { get; }
         private Pair(TcpListener listener, TcpClient client, TcpClient server, X509Certificate2 cert, SslStream aStream, SslStream bStream, FaultingNetworkStream? fault, PeerTransferV2SessionCore a, PeerTransferV2SessionCore b)
         { this.listener = listener; this.client = client; this.server = server; this.cert = cert; this.aStream = aStream; this.bStream = bStream; this.fault = fault; A = a; B = b; }
-        internal static async Task<Pair> CreateAsync(CancellationToken token, bool injectFault = false)
+        internal static async Task<Pair> CreateAsync(CancellationToken token, bool injectFault = false, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>>? approve = null)
         {
             using RSA key = RSA.Create(2048);
             var request = new CertificateRequest("CN=fixture", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -479,9 +570,10 @@ public sealed class PeerTransferV2SessionCoreTests
             var b = new SslStream(server.GetStream(), false, (_, _, _, _) => true);
             await Task.WhenAll(a.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "fixture", ClientCertificates = new X509CertificateCollection { cert } }, token), b.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert, ClientCertificateRequired = true }, token));
             Guid id = Guid.NewGuid();
-            PeerTransferV2NegotiationOptions Options(string local, string remote) => new(new PeerTransferSessionOptions(id, local, remote, "grant") { Authorizer = new Allow(), MaximumConcurrentTransfers = 1 }, 1, 1, 32, 32);
-            var at = PeerTransferV2SessionCore.CreateAsync(a, Options("a", "b"), true, token);
-            var bt = PeerTransferV2SessionCore.CreateAsync(b, Options("b", "a"), false, token);
+            PeerTransferV2NegotiationOptions Options(string local, string remote) => new(new PeerTransferSessionOptions(id, local, remote, "grant") { Authorizer = new Allow(), MaximumConcurrentTransfers = 1 }, 1, 1, 32, 32)
+            { CertificateAuthorizer = (hello, actualCertificate, _) => ValueTask.FromResult(hello.SenderDeviceId == remote && actualCertificate.Span.SequenceEqual(cert.RawData)) };
+            var at = PeerTransferV2SessionCore.CreateAsync(a, Options("a", "b"), true, (_, _, _) => ValueTask.FromResult(true), token);
+            var bt = PeerTransferV2SessionCore.CreateAsync(b, Options("b", "a"), false, approve ?? ((_, _, _) => ValueTask.FromResult(true)), token);
             await Task.WhenAll(at, bt);
             return new(listener, client, server, cert, a, b, fault, await at, await bt);
         }

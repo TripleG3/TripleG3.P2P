@@ -108,6 +108,58 @@ public sealed class PeerTransferV2NegotiationTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Certificate_evidence_callback_rejects_wrong_binding_on_either_peer(bool denyInitiator)
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await TlsPair.CreateAsync(deadline.Token);
+        Guid session = Guid.NewGuid();
+        byte[] expectedA = pair.ClientTls.RemoteCertificate!.GetRawCertData();
+        byte[] expectedB = pair.ServerTls.RemoteCertificate!.GetRawCertData();
+        bool checkedA = false, checkedB = false;
+        var aOptions = Options(session, "a", "b", new Authorizer(true)) with
+        { CertificateAuthorizer = (hello, certificate, _) => { checkedA = true; return ValueTask.FromResult(!denyInitiator && hello.SenderDeviceId == "b" && certificate.Span.SequenceEqual(expectedA)); } };
+        var bOptions = Options(session, "b", "a", new Authorizer(true)) with
+        { CertificateAuthorizer = (hello, certificate, _) => { checkedB = true; return ValueTask.FromResult(denyInitiator && hello.SenderDeviceId == "a" && certificate.Span.SequenceEqual(expectedB)); } };
+        var a = PeerTransferV2Negotiation.NegotiateAsync(pair.ClientTls, aOptions, true, deadline.Token);
+        var b = PeerTransferV2Negotiation.NegotiateAsync(pair.ServerTls, bOptions, false, deadline.Token);
+        await Record.ExceptionAsync(() => Task.WhenAll(a, b).WaitAsync(deadline.Token));
+        Assert.False(a.IsCompletedSuccessfully);
+        Assert.False(b.IsCompletedSuccessfully);
+        Assert.IsType<UnauthorizedAccessException>(await Record.ExceptionAsync(() => denyInitiator ? a : b));
+        Assert.True(denyInitiator ? checkedA : checkedB);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Negotiation_drains_uncooperative_authorization_after_cancellation(bool certificateCallback)
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await TlsPair.CreateAsync(deadline.Token);
+        Guid session = Guid.NewGuid();
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hostResult = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource cancel = new();
+        var serverOptions = Options(session, "b", "a", certificateCallback ? new Authorizer(true) : new BlockingAuthorizer(entered, hostResult));
+        if (certificateCallback)
+            serverOptions = serverOptions with { CertificateAuthorizer = (_, _, _) => { entered.TrySetResult(true); return new ValueTask<bool>(hostResult.Task); } };
+        Task<PeerTransferV2Negotiated> server = PeerTransferV2Negotiation.NegotiateAsync(pair.ServerTls, serverOptions, false, cancel.Token);
+        Task<PeerTransferV2Negotiated> client = PeerTransferV2Negotiation.NegotiateAsync(pair.ClientTls, Options(session, "a", "b", new Authorizer(true)), true, deadline.Token);
+        await entered.Task.WaitAsync(deadline.Token);
+        try
+        {
+            cancel.Cancel();
+            Assert.False(server.IsCompleted);
+        }
+        finally { hostResult.TrySetException(new InvalidOperationException("Late authorization failure.")); }
+        Assert.IsType<InvalidOperationException>(await Record.ExceptionAsync(() => server.WaitAsync(deadline.Token)));
+        Assert.NotNull(await Record.ExceptionAsync(() => client.WaitAsync(deadline.Token)));
+        Assert.True(hostResult.Task.IsFaulted);
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(2)]
     public async Task Malformed_hello_fails_closed(int mode)
@@ -248,6 +300,15 @@ public sealed class PeerTransferV2NegotiationTests
         {
             Hello = hello;
             return ValueTask.FromResult(accept ? PeerTransferSessionAuthorization.Allow() : PeerTransferSessionAuthorization.Deny("denied"));
+        }
+    }
+
+    private sealed class BlockingAuthorizer(TaskCompletionSource<bool> entered, TaskCompletionSource<bool> result) : IPeerTransferSessionAuthorizer
+    {
+        public async ValueTask<PeerTransferSessionAuthorization> AuthorizeAsync(PeerTransferSessionHello hello, CancellationToken cancellationToken)
+        {
+            entered.TrySetResult(true);
+            return await result.Task ? PeerTransferSessionAuthorization.Allow() : PeerTransferSessionAuthorization.Deny("Denied.");
         }
     }
 

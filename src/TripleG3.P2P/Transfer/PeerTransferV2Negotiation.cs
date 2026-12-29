@@ -6,7 +6,11 @@ using System.Text;
 namespace TripleG3.P2P.Transfer;
 
 internal sealed record PeerTransferV2NegotiationOptions(
-    PeerTransferSessionOptions Session, int SequenceWindow, int ReceiveCredits, int ReceiveFrameBytes, long ReceiveBudgetBytes);
+    PeerTransferSessionOptions Session, int SequenceWindow, int ReceiveCredits, int ReceiveFrameBytes, long ReceiveBudgetBytes)
+{
+    // The callback receives a copy of the actual remote TLS certificate, not peer-supplied claims.
+    internal Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>>? CertificateAuthorizer { get; init; }
+}
 
 internal sealed record PeerTransferV2Negotiated(
     PeerTransferV2State State, int RemoteCredits, int RemoteFrameBytes, long RemoteBudgetBytes,
@@ -17,6 +21,8 @@ internal sealed record PeerTransferV2Negotiated(
 // Null/session validation, missing authorizer and TLS precondition failures leave ownership with the
 // caller. Once those checks pass, this method owns the stream, even if limit validation or handshake
 // fails. A successful final write is not proof that the peer received it or stayed connected.
+// Host callbacks must complete promptly on cancellation; negotiation drains them rather than
+// returning while host code may still have effects, so an uncooperative callback can delay teardown.
 internal static class PeerTransferV2Negotiation
 {
     private const int MaximumHandshakePayload = 8192;
@@ -60,9 +66,18 @@ internal static class PeerTransferV2Negotiation
                 acceptorPayload = localPayload;
             }
             ValidateRemote(remote, options);
-            var authorization = await options.Session.Authorizer.AuthorizeAsync(
-                new PeerTransferSessionHello(remote.SessionId, remote.Sender, remote.Receiver, remote.Grant), timeout.Token).ConfigureAwait(false);
+            var hello = new PeerTransferSessionHello(remote.SessionId, remote.Sender, remote.Receiver, remote.Grant);
+            var authorization = await options.Session.Authorizer.AuthorizeAsync(hello, timeout.Token).ConfigureAwait(false);
+            timeout.Token.ThrowIfCancellationRequested();
             if (!authorization.Accepted) throw new UnauthorizedAccessException("Remote peer was not authorized.");
+            if (options.CertificateAuthorizer is { } certificateAuthorizer)
+            {
+                byte[] certificate = stream.RemoteCertificate?.GetRawCertData()
+                    ?? throw new UnauthorizedAccessException("Remote TLS certificate is missing.");
+                bool accepted = await certificateAuthorizer(hello, certificate, timeout.Token).ConfigureAwait(false);
+                timeout.Token.ThrowIfCancellationRequested();
+                if (!accepted) throw new UnauthorizedAccessException("Remote TLS certificate was not authorized.");
+            }
             if (!initiator) await Send(stream, PeerTransferV2FrameKind.HelloReply, localPayload, timeout.Token).ConfigureAwait(false);
             var state = PeerTransferV2State.Create(options.Session.SessionId,
                 initiator ? PeerTransferV2Origin.Initiator : PeerTransferV2Origin.Acceptor,

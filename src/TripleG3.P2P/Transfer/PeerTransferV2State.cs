@@ -93,6 +93,17 @@ internal sealed class PeerTransferV2State
         }
     }
 
+    internal void RejectInboundOpen(PeerTransferV2Id id)
+    {
+        lock (gate)
+        {
+            Entry entry = Find(id, RemoteOrigin);
+            if (entry.Terminal || entry.Sealed || entry.Writes != 0 || entry.Used)
+                throw new InvalidDataException("Unexpected inbound open rejection.");
+            Remove(id);
+        }
+    }
+
     // A rejection is legal only before any transfer operation or terminal transition.
     internal void ReceiveOpenRejection(PeerTransferV2Id id)
     {
