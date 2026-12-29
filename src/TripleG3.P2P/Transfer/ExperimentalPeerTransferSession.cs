@@ -3,13 +3,14 @@ using System.Net.Security;
 
 namespace TripleG3.P2P.Transfer;
 
-/// <summary>Explicit experimental v2 binary transfers over a mutually authenticated TLS stream.</summary>
+/// <summary>Explicit experimental v2 binary transfers over mutually authenticated TLS or a host-attested channel.</summary>
 /// <remarks>
 /// Both peers must use this API; it does not fall back to v1. The host validates certificate chains,
 /// binds the certificate to the expected device, authorizes the session, and approves every inbound
 /// transfer. Callbacks must honor cancellation promptly and must not start detached work; teardown
 /// drains them. Up to two transfers may be active per session. Control-only and older transfer sessions reject negotiation.
-/// Argument and TLS precondition failures leave stream ownership with the caller; after those checks
+/// Trusted channels require the host to provide a verified protected connection and its actual peer certificate;
+/// see <see cref="TrustedPeerChannel"/>. Argument and channel precondition failures leave stream ownership with the caller; after those checks
 /// the session owns the stream, including negotiation failures. Dispose the session asynchronously.
 /// </remarks>
 public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
@@ -66,7 +67,19 @@ public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
         Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, int maximumInboundTransferBytes, CancellationToken cancellationToken = default) =>
         CreateAsync(stream, options, certificateAuthorizer, approveInbound, maximumInboundTransferBytes, false, cancellationToken);
 
-    private static async Task<ExperimentalPeerTransferSession> CreateAsync(SslStream stream, PeerTransferSessionOptions options,
+    /// <summary>Negotiates a transfer session on an explicitly host-attested connecting channel.</summary>
+    public static Task<ExperimentalPeerTransferSession> ConnectTrustedAsync(TrustedPeerChannel channel, PeerTransferSessionOptions options,
+        Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
+        Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, int maximumInboundTransferBytes = MaximumTransferBytes, CancellationToken cancellationToken = default) =>
+        CreateAsync(channel, options, certificateAuthorizer, approveInbound, maximumInboundTransferBytes, true, cancellationToken);
+
+    /// <summary>Negotiates a transfer session on an explicitly host-attested accepting channel.</summary>
+    public static Task<ExperimentalPeerTransferSession> AcceptTrustedAsync(TrustedPeerChannel channel, PeerTransferSessionOptions options,
+        Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
+        Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, int maximumInboundTransferBytes = MaximumTransferBytes, CancellationToken cancellationToken = default) =>
+        CreateAsync(channel, options, certificateAuthorizer, approveInbound, maximumInboundTransferBytes, false, cancellationToken);
+
+    private static async Task<ExperimentalPeerTransferSession> CreateAsync(object stream, PeerTransferSessionOptions options,
         Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
         Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, int maximumInboundTransferBytes, bool initiator, CancellationToken token)
     {
@@ -87,7 +100,12 @@ public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
             if (!TryParse(envelope, limit, out int length)) return false;
             return await approveInbound(envelope[8..].ToArray(), length, ct).ConfigureAwait(false);
         }
-        var core = await PeerTransferV2SessionCore.CreateAsync(stream, config, initiator, Approve, token).ConfigureAwait(false);
+        var core = stream switch
+        {
+            SslStream tls => await PeerTransferV2SessionCore.CreateAsync(tls, config, initiator, Approve, token).ConfigureAwait(false),
+            TrustedPeerChannel channel => await PeerTransferV2SessionCore.CreateAsync(channel, config, initiator, Approve, token).ConfigureAwait(false),
+            _ => throw new ArgumentException("Unsupported channel.", nameof(stream))
+        };
         var session = new ExperimentalPeerTransferSession(core, maximumInboundTransferBytes);
         negotiatedLimit.SetResult(session.MaximumNegotiatedTransferBytes);
         return session;

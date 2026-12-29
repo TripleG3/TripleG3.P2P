@@ -4,8 +4,9 @@ namespace TripleG3.P2P.Transfer;
 
 /// <summary>Experimental v2 session for bounded opaque control messages. No transfer API is exposed.</summary>
 /// <remarks>
-/// Requires an already authenticated, encrypted, signed, mutually authenticated, readable and writable
-/// TLS stream with the correct client/server role. The host must validate the TLS certificate chain
+/// The TLS entry points require an already authenticated, encrypted, signed, mutually authenticated, readable and writable
+/// TLS stream with the correct client/server role. The trusted-channel entry points instead rely on the
+/// host's explicit channel attestation; see <see cref="TrustedPeerChannel"/>. The host must validate the certificate chain
 /// and bind the supplied certificate bytes to the expected peer. This type takes exclusive ownership
 /// after argument and TLS precondition checks; callers must
 /// not read, write, or dispose it after ownership transfers. Invalid arguments or TLS preconditions
@@ -40,8 +41,22 @@ public sealed class ExperimentalPeerControlSession : IAsyncDisposable
         int maximumInboundControlBytes = 4096, CancellationToken cancellationToken = default) =>
         CreateAsync(stream, options, certificateAuthorizer, maximumInboundControlBytes, false, cancellationToken);
 
+    /// <summary>Negotiates over an explicitly host-attested connecting channel.</summary>
+    public static Task<ExperimentalPeerControlSession> ConnectTrustedAsync(
+        TrustedPeerChannel channel, PeerTransferSessionOptions options,
+        Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
+        int maximumInboundControlBytes = 4096, CancellationToken cancellationToken = default) =>
+        CreateAsync(channel, options, certificateAuthorizer, maximumInboundControlBytes, true, cancellationToken);
+
+    /// <summary>Negotiates over an explicitly host-attested accepting channel.</summary>
+    public static Task<ExperimentalPeerControlSession> AcceptTrustedAsync(
+        TrustedPeerChannel channel, PeerTransferSessionOptions options,
+        Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
+        int maximumInboundControlBytes = 4096, CancellationToken cancellationToken = default) =>
+        CreateAsync(channel, options, certificateAuthorizer, maximumInboundControlBytes, false, cancellationToken);
+
     private static async Task<ExperimentalPeerControlSession> CreateAsync(
-        SslStream stream, PeerTransferSessionOptions options,
+        object stream, PeerTransferSessionOptions options,
         Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
         int maximumInboundControlBytes, bool initiator, CancellationToken cancellationToken)
     {
@@ -54,8 +69,12 @@ public sealed class ExperimentalPeerControlSession : IAsyncDisposable
         var effective = options with { MaximumConcurrentTransfers = 1 };
         var negotiatedOptions = new PeerTransferV2NegotiationOptions(effective, 1, 1, 256, 256)
         { CertificateAuthorizer = certificateAuthorizer, ReceiveControlBytes = maximumInboundControlBytes };
-        var core = await PeerTransferV2SessionCore.CreateAsync(stream, negotiatedOptions, initiator,
-            (_, _, _) => ValueTask.FromResult(false), cancellationToken).ConfigureAwait(false);
+        var core = stream switch
+        {
+            SslStream tls => await PeerTransferV2SessionCore.CreateAsync(tls, negotiatedOptions, initiator, (_, _, _) => ValueTask.FromResult(false), cancellationToken).ConfigureAwait(false),
+            TrustedPeerChannel channel => await PeerTransferV2SessionCore.CreateAsync(channel, negotiatedOptions, initiator, (_, _, _) => ValueTask.FromResult(false), cancellationToken).ConfigureAwait(false),
+            _ => throw new ArgumentException("Unsupported channel.", nameof(stream))
+        };
         return new(core);
     }
 

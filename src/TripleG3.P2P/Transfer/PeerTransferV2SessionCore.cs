@@ -9,7 +9,7 @@ namespace TripleG3.P2P.Transfer;
 internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
 {
     private readonly object gate = new();
-    private readonly SslStream stream;
+    private readonly Stream stream;
     private readonly PeerTransferV2Negotiated negotiated;
     private readonly PeerTransferV2NegotiationOptions options;
     private readonly PeerTransferV2ReceiveBudget budget;
@@ -29,7 +29,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     private Task? disposal;
     private Task shutdownCompletion = Task.CompletedTask;
 
-    private PeerTransferV2SessionCore(SslStream stream, PeerTransferV2Negotiated negotiated, PeerTransferV2NegotiationOptions options, bool initiator, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound)
+    private PeerTransferV2SessionCore(Stream stream, PeerTransferV2Negotiated negotiated, PeerTransferV2NegotiationOptions options, bool initiator, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound)
     {
         this.stream = stream; this.negotiated = negotiated; this.options = options; this.approveInbound = approveInbound;
         localOrigin = initiator ? PeerTransferV2Origin.Initiator : PeerTransferV2Origin.Acceptor;
@@ -44,6 +44,23 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
 
     internal static async Task<PeerTransferV2SessionCore> CreateAsync(SslStream stream, PeerTransferV2NegotiationOptions options, bool initiator, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound, CancellationToken token)
     {
+        ValidateCreate(options, approveInbound);
+        var result = await PeerTransferV2Negotiation.NegotiateAsync(stream, options, initiator, token).ConfigureAwait(false);
+        try { return new(stream, result, options, initiator, approveInbound); }
+        catch { stream.Dispose(); throw; }
+    }
+
+    internal static async Task<PeerTransferV2SessionCore> CreateAsync(TrustedPeerChannel channel, PeerTransferV2NegotiationOptions options, bool initiator, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(channel);
+        ValidateCreate(options, approveInbound);
+        var result = await PeerTransferV2Negotiation.NegotiateAsync(channel, options, initiator, token).ConfigureAwait(false);
+        try { return new(channel.Stream, result, options, initiator, approveInbound); }
+        catch { channel.Stream.Dispose(); throw; }
+    }
+
+    private static void ValidateCreate(PeerTransferV2NegotiationOptions options, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound)
+    {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.Session);
         ArgumentNullException.ThrowIfNull(approveInbound);
@@ -51,9 +68,6 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
         if (options.ConcurrentTransfers && options.ReceiveBudgetBytes < (long)options.Session.MaximumConcurrentTransfers * options.ReceiveCredits * options.ReceiveFrameBytes)
             throw new ArgumentException("Receive budget cannot cover all concurrent transfers.", nameof(options));
         if (options.CertificateAuthorizer is null) throw new ArgumentException("Certificate-bound authorization is required.", nameof(options));
-        var result = await PeerTransferV2Negotiation.NegotiateAsync(stream, options, initiator, token).ConfigureAwait(false);
-        try { return new(stream, result, options, initiator, approveInbound); }
-        catch { stream.Dispose(); throw; }
     }
 
     internal async Task<Transfer> OpenAsync(ReadOnlyMemory<byte> metadata, CancellationToken token)

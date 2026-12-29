@@ -51,13 +51,36 @@ internal static class PeerTransferV2Negotiation
         if (!stream.IsAuthenticated || !stream.IsEncrypted || !stream.IsSigned || !stream.IsMutuallyAuthenticated ||
             !stream.CanRead || !stream.CanWrite || stream.IsServer == initiator)
             throw new ArgumentException("A mutually authenticated TLS stream with the correct role is required.", nameof(stream));
+        return await NegotiateOwnedAsync(stream, options, initiator, () => stream.RemoteCertificate?.GetRawCertData(), cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<PeerTransferV2Negotiated> NegotiateAsync(
+        TrustedPeerChannel channel, PeerTransferV2NegotiationOptions options, bool initiator, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(channel);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.Session);
+        options.Session.Validate();
+        if (options.Session.Authorizer is null) throw new ArgumentException("A host authorizer is required.", nameof(options));
+        Stream stream = channel.Consume(initiator);
+        return await NegotiateOwnedAsync(stream, options, initiator, channel.CopyCertificate, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<PeerTransferV2Negotiated> NegotiateOwnedAsync(
+        Stream stream, PeerTransferV2NegotiationOptions options, bool initiator, Func<byte[]?> peerCertificate, CancellationToken cancellationToken)
+    {
+        HandshakeOwnership? ownership = null;
+        CancellationTokenSource? timeout = null;
+        bool inHostCallback = false;
         try
         {
+            timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            ownership = new HandshakeOwnership(stream, timeout.Token);
+            timeout.CancelAfter(options.Session.HandshakeTimeout);
+            timeout.Token.ThrowIfCancellationRequested();
             uint capabilities = SessionControlCapability | (options.ConcurrentTransfers ? ConcurrentTransfersCapability : 0) |
                 (options.ReceiveTransferBytes.HasValue ? TransferLimitCapability : 0);
             ValidateLimits(options.SequenceWindow, options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, capabilities, options.ReceiveControlBytes, options.ReceiveTransferBytes);
-            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(options.Session.HandshakeTimeout);
             var local = new Hello(options.Session.SessionId, options.Session.LocalDeviceId, options.Session.RemoteDeviceId,
                 options.Session.SessionGrant, new PeerTransferV2Offer(2, Guid.NewGuid(), options.Session.MaximumConcurrentTransfers, options.SequenceWindow),
                 options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, capabilities, options.ReceiveControlBytes, options.ReceiveTransferBytes);
@@ -79,14 +102,19 @@ internal static class PeerTransferV2Negotiation
             }
             ValidateRemote(remote, options);
             var hello = new PeerTransferSessionHello(remote.SessionId, remote.Sender, remote.Receiver, remote.Grant);
-            var authorization = await options.Session.Authorizer.AuthorizeAsync(hello, timeout.Token).ConfigureAwait(false);
+            var authorizer = options.Session.Authorizer ?? throw new ArgumentException("A host authorizer is required.", nameof(options));
+            inHostCallback = true;
+            var authorization = await authorizer.AuthorizeAsync(hello, timeout.Token).ConfigureAwait(false);
+            inHostCallback = false;
             timeout.Token.ThrowIfCancellationRequested();
             if (!authorization.Accepted) throw new UnauthorizedAccessException("Remote peer was not authorized.");
             if (options.CertificateAuthorizer is { } certificateAuthorizer)
             {
-                byte[] certificate = stream.RemoteCertificate?.GetRawCertData()
+                byte[] certificate = peerCertificate()
                     ?? throw new UnauthorizedAccessException("Remote TLS certificate is missing.");
+                inHostCallback = true;
                 bool accepted = await certificateAuthorizer(hello, certificate, timeout.Token).ConfigureAwait(false);
+                inHostCallback = false;
                 timeout.Token.ThrowIfCancellationRequested();
                 if (!accepted) throw new UnauthorizedAccessException("Remote TLS certificate was not authorized.");
             }
@@ -105,13 +133,60 @@ internal static class PeerTransferV2Negotiation
                 VerifyTranscript(transcript, await Receive(stream, PeerTransferV2FrameKind.Confirm, timeout.Token).ConfigureAwait(false));
                 await Send(stream, PeerTransferV2FrameKind.ConfirmReply, transcript, timeout.Token).ConfigureAwait(false);
             }
+            ownership.Transfer();
             return new(state, remote.Credits, remote.FrameBytes, remote.Budget, remote.Offer.MaximumActiveTransfers, remote.Offer.SequenceWindow, remote.ControlBytes, remote.TransferBytes);
         }
         catch
         {
+            if (!inHostCallback) timeout?.Token.ThrowIfCancellationRequested();
+            throw;
+        }
+        finally
+        {
+            if (ownership is null)
+            {
+                try { stream.Dispose(); } catch { }
+            }
+            else ownership.Dispose();
+            timeout?.Dispose();
+        }
+    }
+
+    // Exactly one owner closes the stream. Disposing the registration waits for a racing
+    // cancellation callback before a successful handoff can return.
+    private sealed class HandshakeOwnership : IDisposable
+    {
+        private readonly Stream stream;
+        private readonly CancellationToken token;
+        private readonly CancellationTokenRegistration registration;
+        private int state; // 0 = handshake, 1 = closing/closed, 2 = transferred
+
+        internal HandshakeOwnership(Stream stream, CancellationToken token)
+        {
+            this.stream = stream;
+            this.token = token;
+            registration = token.UnsafeRegister(static value => ((HandshakeOwnership)value!).Close(), this);
+        }
+
+        private void Close()
+        {
+            if (Interlocked.CompareExchange(ref state, 1, 0) != 0) return;
             try { stream.Dispose(); }
             catch { }
-            throw;
+        }
+
+        internal void Transfer()
+        {
+            registration.Dispose();
+            token.ThrowIfCancellationRequested();
+            if (Interlocked.CompareExchange(ref state, 2, 0) != 0)
+                throw new OperationCanceledException(token);
+        }
+
+        public void Dispose()
+        {
+            registration.Dispose();
+            Close();
         }
     }
 
