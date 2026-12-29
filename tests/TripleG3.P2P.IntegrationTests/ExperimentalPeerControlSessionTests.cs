@@ -65,6 +65,32 @@ public sealed class ExperimentalPeerControlSessionTests
     }
 
     [Fact]
+    public async Task Concurrent_bidirectional_control_producers_preserve_all_messages()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var aTask = ExperimentalPeerControlSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), cancellationToken: deadline.Token);
+        var bTask = ExperimentalPeerControlSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), cancellationToken: deadline.Token);
+        await Task.WhenAll(aTask, bTask);
+        await using var a = await aTask;
+        await using var b = await bTask;
+        for (int batch = 0; batch < 20; batch++)
+        {
+            Task[] writes = Enumerable.Range(0, 4).Select(i => a.SendAsync(new byte[] { (byte)i }, deadline.Token))
+                .Concat(Enumerable.Range(0, 4).Select(i => b.SendAsync(new byte[] { (byte)(i + 10) }, deadline.Token))).ToArray();
+            await Task.WhenAll(writes).WaitAsync(deadline.Token);
+            var readA = new HashSet<byte>(); var readB = new HashSet<byte>();
+            for (int i = 0; i < 4; i++)
+            {
+                readA.Add((await a.ReadAsync(deadline.Token)).Span[0]);
+                readB.Add((await b.ReadAsync(deadline.Token)).Span[0]);
+            }
+            Assert.Equal(new byte[] { 10, 11, 12, 13 }, readA.Order());
+            Assert.Equal(new byte[] { 0, 1, 2, 3 }, readB.Order());
+        }
+    }
+
+    [Fact]
     public async Task Wrong_certificate_authorization_fails_both_sides()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));

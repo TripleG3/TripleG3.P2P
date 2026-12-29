@@ -11,7 +11,9 @@ namespace TripleG3.P2P.Transfer;
 /// not read, write, or dispose it after ownership transfers. Invalid arguments or TLS preconditions
 /// leave ownership with the caller; after those checks, failure or cancellation disposes the stream.
 /// V2 negotiation never falls back to v1.
-/// A receive queue overflow or protocol/transport failure ends the session. Disposing closes it.
+/// A receive queue overflow, more than 1024 inbound controls per one-second fixed window, or a
+/// protocol/transport failure ends the session. The rate limit is local and is not negotiated.
+/// Disposing closes the session.
 /// Host authorizers must honor cancellation and finish promptly; callbacks are drained on teardown.
 /// </remarks>
 public sealed class ExperimentalPeerControlSession : IAsyncDisposable

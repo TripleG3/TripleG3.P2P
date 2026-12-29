@@ -19,6 +19,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
     private readonly Channel<ControlMessage> controls = Channel.CreateBounded<ControlMessage>(8);
     private readonly PeerTransferV2Origin localOrigin;
     private ulong sentControlSequence, receivedControlSequence;
+    private readonly PeerTransferV2ControlRateLimit controlRate = new(1024, 1000);
     private readonly CancellationTokenSource shutdown = new();
     private readonly Task reader;
     private readonly Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound;
@@ -137,6 +138,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
             if (frame.Id.Epoch != negotiated.State.Epoch || frame.Id.Origin != remoteOrigin || receivedControlSequence == ulong.MaxValue ||
                 frame.Id.Sequence != receivedControlSequence + 1 || frame.Payload.IsEmpty || frame.Payload.Length > options.ReceiveControlBytes)
                 throw new InvalidDataException("Invalid session control frame.");
+            if (!controlRate.TryConsume(Environment.TickCount64)) throw new InvalidDataException("Session control rate exceeded.");
             if (!controls.Writer.TryWrite(new ControlMessage(frame.Payload.ToArray()))) throw new InvalidDataException("Session control queue overflow.");
             receivedControlSequence++;
             return;
