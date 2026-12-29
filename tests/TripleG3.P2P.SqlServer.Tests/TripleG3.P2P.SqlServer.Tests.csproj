@@ -14,5 +14,6 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <None Include="..\..\src\TripleG3.P2P.SqlServer\LeaseSchema.sql" Link="LeaseSchema.sql" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\src\TripleG3.P2P.SqlServer\DeliverySchema.sql" Link="DeliverySchema.sql" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\src\TripleG3.P2P.SqlServer\RecipientSchema.sql" Link="RecipientSchema.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
