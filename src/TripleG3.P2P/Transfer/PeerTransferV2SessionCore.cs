@@ -116,6 +116,8 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
             if (!transfer.sender || !transfer.opened.TrySetException(new IOException("Transfer rejected."))) throw new InvalidDataException("Unexpected rejection.");
             negotiated.State.ReceiveOpenRejection(frame.Id); transfer.credit!.Close(); active = null; return;
         }
+        if (transfer.sender && !transfer.opened.Task.IsCompletedSuccessfully)
+            throw new InvalidDataException("Transfer frame arrived before open acceptance.");
         if (frame.Kind is not (PeerTransferV2FrameKind.Data or PeerTransferV2FrameKind.Credit)) Empty(frame);
         var disposition = transfer.sequence.Apply(frame.Kind, false);
         switch (frame.Kind)

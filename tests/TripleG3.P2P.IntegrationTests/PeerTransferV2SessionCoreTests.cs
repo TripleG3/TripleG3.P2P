@@ -11,6 +11,18 @@ namespace TripleG3.P2P.IntegrationTests;
 public sealed class PeerTransferV2SessionCoreTests
 {
     [Fact]
+    public async Task Duplicate_acceptance_fails_session_and_pending_transfer()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var outgoing = await pair.A.OpenAsync(deadline.Token);
+        var incoming = await pair.B.AcceptAsync(deadline.Token);
+        await pair.SendRawBAsync(new(PeerTransferV2FrameKind.OpenAccepted, outgoing.Id, ReadOnlyMemory<byte>.Empty), deadline.Token);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => outgoing.WaitRetiredAsync(deadline.Token)));
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => incoming.WaitRetiredAsync(deadline.Token)));
+    }
+
+    [Fact]
     public async Task Automated_sessions_complete_120_transfers_with_bounded_credit()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
@@ -363,6 +375,36 @@ public sealed class PeerTransferV2SessionCoreTests
         Assert.Equal(failAfter, pair.BytesBeforeFault);
     }
 
+    [Theory]
+    [InlineData((int)PeerTransferV2FrameKind.Cancel)]
+    [InlineData((int)PeerTransferV2FrameKind.Failed)]
+    public async Task Preaccept_terminal_from_hostile_tls_peer_fails_pending_open(int kind)
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        using RSA key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=fixture", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        using var cert = X509CertificateLoader.LoadPkcs12(generated.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.UserKeySet);
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var client = new TcpClient(); await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, deadline.Token);
+        using var server = await listener.AcceptTcpClientAsync(deadline.Token);
+        await using var a = new SslStream(client.GetStream(), false, (_, _, _, _) => true);
+        await using var b = new SslStream(server.GetStream(), false, (_, _, _, _) => true);
+        await Task.WhenAll(a.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "fixture", ClientCertificates = new X509CertificateCollection { cert } }, deadline.Token), b.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert, ClientCertificateRequired = true }, deadline.Token));
+        Guid session = Guid.NewGuid();
+        PeerTransferV2NegotiationOptions Options(string local, string remote) => new(new PeerTransferSessionOptions(session, local, remote, "grant") { Authorizer = new Allow(), MaximumConcurrentTransfers = 1 }, 1, 1, 32, 32);
+        var creating = PeerTransferV2SessionCore.CreateAsync(a, Options("a", "b"), true, deadline.Token);
+        var accepting = PeerTransferV2Negotiation.NegotiateAsync(b, Options("b", "a"), false, deadline.Token);
+        await Task.WhenAll(creating, accepting);
+        await using var core = await creating;
+        Task<PeerTransferV2SessionCore.Transfer> pending = core.OpenAsync(deadline.Token);
+        var open = await PeerTransferV2Wire.ReadAsync(b, 8192, deadline.Token);
+        Assert.Equal(PeerTransferV2FrameKind.Open, open.Kind);
+        await PeerTransferV2Wire.WriteAsync(b, new((PeerTransferV2FrameKind)kind, open.Id, ReadOnlyMemory<byte>.Empty), 8192, deadline.Token);
+        Assert.IsType<IOException>(await Record.ExceptionAsync(() => pending.WaitAsync(deadline.Token)));
+        Assert.False(deadline.IsCancellationRequested);
+    }
+
     private sealed class Allow : IPeerTransferSessionAuthorizer
     {
         public ValueTask<PeerTransferSessionAuthorization> AuthorizeAsync(PeerTransferSessionHello hello, CancellationToken cancellationToken) => ValueTask.FromResult(PeerTransferSessionAuthorization.Allow());
@@ -417,12 +459,12 @@ public sealed class PeerTransferV2SessionCoreTests
         private readonly TcpListener listener;
         private readonly TcpClient client, server;
         private readonly X509Certificate2 cert;
-        private readonly SslStream aStream;
+        private readonly SslStream aStream, bStream;
         private readonly FaultingNetworkStream? fault;
         internal PeerTransferV2SessionCore A { get; }
         internal PeerTransferV2SessionCore B { get; }
-        private Pair(TcpListener listener, TcpClient client, TcpClient server, X509Certificate2 cert, SslStream aStream, FaultingNetworkStream? fault, PeerTransferV2SessionCore a, PeerTransferV2SessionCore b)
-        { this.listener = listener; this.client = client; this.server = server; this.cert = cert; this.aStream = aStream; this.fault = fault; A = a; B = b; }
+        private Pair(TcpListener listener, TcpClient client, TcpClient server, X509Certificate2 cert, SslStream aStream, SslStream bStream, FaultingNetworkStream? fault, PeerTransferV2SessionCore a, PeerTransferV2SessionCore b)
+        { this.listener = listener; this.client = client; this.server = server; this.cert = cert; this.aStream = aStream; this.bStream = bStream; this.fault = fault; A = a; B = b; }
         internal static async Task<Pair> CreateAsync(CancellationToken token, bool injectFault = false)
         {
             using RSA key = RSA.Create(2048);
@@ -441,7 +483,7 @@ public sealed class PeerTransferV2SessionCoreTests
             var at = PeerTransferV2SessionCore.CreateAsync(a, Options("a", "b"), true, token);
             var bt = PeerTransferV2SessionCore.CreateAsync(b, Options("b", "a"), false, token);
             await Task.WhenAll(at, bt);
-            return new(listener, client, server, cert, a, fault, await at, await bt);
+            return new(listener, client, server, cert, a, b, fault, await at, await bt);
         }
         internal void ArmWriteFault(int bytes) => fault!.Arm(bytes);
         internal Task WaitForPartialWriteAsync(CancellationToken token) => fault!.Entered.Task.WaitAsync(token);
@@ -449,6 +491,8 @@ public sealed class PeerTransferV2SessionCoreTests
         internal int BytesBeforeFault => fault!.BytesBeforeFault;
         internal async Task SendRawAAsync(PeerTransferV2Frame frame, CancellationToken token) =>
             await PeerTransferV2Wire.WriteAsync(aStream, frame, 8192, token);
+        internal async Task SendRawBAsync(PeerTransferV2Frame frame, CancellationToken token) =>
+            await PeerTransferV2Wire.WriteAsync(bStream, frame, 8192, token);
         internal async Task SendPartialPayloadAndDisconnectAsync(PeerTransferV2Id id, CancellationToken token)
         {
             using MemoryStream buffer = new();
