@@ -203,7 +203,12 @@ public sealed class ConnectedDeviceHostCoordinatorTests
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var renewed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var roleExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var authority = new Authority { Renew = _ => { renewed.TrySetResult(); return false; } };
+        var authority = new Authority { Renew = _ =>
+        {
+            if (!entered.Task.IsCompleted) return true;
+            renewed.TrySetResult();
+            return false;
+        } };
         var runtime = new Runtime { Host = (_, token) =>
         {
             entered.TrySetResult();
