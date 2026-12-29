@@ -435,17 +435,21 @@ public sealed class ExperimentalPeerControlSessionTests
         Assert.IsType<IOException>(await Record.ExceptionAsync(() => oppositeReceiver.WaitForOutcomeAsync(deadline.Token)));
     }
 
-    [Fact]
-    public async Task Public_transfer_512k_is_bounded_verified_and_sequential()
+    [Theory]
+    [InlineData(512 * 1024)]
+    [InlineData(2 * 1024 * 1024)]
+    public async Task Public_transfer_is_bounded_verified_and_sequential(int length)
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var aTask = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, cert, _) => ValueTask.FromResult(cert.Span.SequenceEqual(pair.Certificate.RawData)), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
-        var bTask = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, cert, _) => ValueTask.FromResult(cert.Span.SequenceEqual(pair.Certificate.RawData)), (metadata, length, _) => ValueTask.FromResult(metadata.Span.SequenceEqual(new byte[] { 7 }) && length == 512 * 1024), deadline.Token);
+        var aTask = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, cert, _) => ValueTask.FromResult(cert.Span.SequenceEqual(pair.Certificate.RawData)), (_, _, _) => ValueTask.FromResult(true), length, deadline.Token);
+        var bTask = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, cert, _) => ValueTask.FromResult(cert.Span.SequenceEqual(pair.Certificate.RawData)), (metadata, size, _) => ValueTask.FromResult(metadata.Span.SequenceEqual(new byte[] { 7 }) && size == length), length, deadline.Token);
         await Task.WhenAll(aTask, bTask);
         await using var a = await aTask;
         await using var b = await bTask;
-        byte[] data = RandomNumberGenerator.GetBytes(512 * 1024);
+        Assert.Equal(length, a.MaximumNegotiatedTransferBytes);
+        Assert.Equal(length, b.MaximumNegotiatedTransferBytes);
+        byte[] data = RandomNumberGenerator.GetBytes(length);
         var sender = await a.OpenAsync(new byte[] { 7 }, data.Length, deadline.Token);
         var receiver = await b.AcceptTransferAsync(deadline.Token);
         Assert.Equal(new byte[] { 7 }, receiver.Metadata.ToArray());
@@ -469,7 +473,7 @@ public sealed class ExperimentalPeerControlSessionTests
         await stalled.WaitAsync(deadline.Token);
         Task produce = Task.Run(async () =>
         {
-            for (int i = 5; i < 32; i++) await sender.SendAsync(data.AsMemory(i * 16384, 16384), deadline.Token);
+            for (int i = 5; i < data.Length / 16384; i++) await sender.SendAsync(data.AsMemory(i * 16384, 16384), deadline.Token);
             await sender.FinishAsync(deadline.Token);
         });
         while (await receiver.ReadAsync(deadline.Token) is { } lease)
@@ -489,6 +493,97 @@ public sealed class ExperimentalPeerControlSessionTests
         await reverseReceiver.CompleteAsync(deadline.Token);
         Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await reverse.WaitForOutcomeAsync(deadline.Token));
         Assert.Equal(ExperimentalPeerTransferOutcome.Completed, await reverseReceiver.WaitForOutcomeAsync(deadline.Token));
+    }
+
+    [Theory]
+    [InlineData(int.MaxValue)]
+    [InlineData(-1)]
+    [InlineData(512 * 1024 + 1)]
+    public async Task Mismatched_limits_use_minimum_and_reject_forged_offers_before_host_approval(int forgedLength)
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        int approvals = 0;
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => { Interlocked.Increment(ref approvals); return ValueTask.FromResult(true); }, ExperimentalPeerTransferSession.HardMaximumTransferBytes, deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => { Interlocked.Increment(ref approvals); return ValueTask.FromResult(true); }, deadline.Token);
+        await Task.WhenAll(at, bt);
+        await using var a = await at; await using var b = await bt;
+        Assert.Equal(ExperimentalPeerTransferSession.MaximumTransferBytes, a.MaximumNegotiatedTransferBytes);
+        Assert.Equal(a.MaximumNegotiatedTransferBytes, b.MaximumNegotiatedTransferBytes);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => a.OpenAsync(ReadOnlyMemory<byte>.Empty, a.MaximumNegotiatedTransferBytes + 1, deadline.Token));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => b.OpenAsync(ReadOnlyMemory<byte>.Empty, b.MaximumNegotiatedTransferBytes + 1, deadline.Token));
+        byte[] forged = new byte[8];
+        "TGB2"u8.CopyTo(forged);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(forged.AsSpan(4), forgedLength);
+        var core = (PeerTransferV2SessionCore)typeof(ExperimentalPeerTransferSession)
+            .GetField("core", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(a)!;
+        await Assert.ThrowsAsync<IOException>(() => core.OpenAsync(forged, deadline.Token));
+        Assert.Equal(0, Volatile.Read(ref approvals));
+        var reverseCore = (PeerTransferV2SessionCore)typeof(ExperimentalPeerTransferSession)
+            .GetField("core", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(b)!;
+        await Assert.ThrowsAsync<IOException>(() => reverseCore.OpenAsync(forged, deadline.Token));
+        Assert.Equal(0, Volatile.Read(ref approvals));
+        var valid = await a.OpenAsync(ReadOnlyMemory<byte>.Empty, a.MaximumNegotiatedTransferBytes, deadline.Token);
+        var receiver = await b.AcceptTransferAsync(deadline.Token);
+        Assert.Equal(a.MaximumNegotiatedTransferBytes, receiver.Length);
+        Assert.Equal(1, Volatile.Read(ref approvals));
+        valid.Cancel();
+        await valid.WaitForOutcomeAsync(deadline.Token);
+        await receiver.WaitForOutcomeAsync(deadline.Token);
+    }
+
+    [Fact]
+    public async Task Older_concurrent_transfer_hello_is_rejected_without_fallback()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var accepting = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var legacyOptions = new PeerTransferV2NegotiationOptions(Options(pair.Id, "a", "b") with { MaximumConcurrentTransfers = 2 }, 2, 4, 16384, 131072)
+        { ConcurrentTransfers = true, CertificateAuthorizer = (_, _, _) => ValueTask.FromResult(true) };
+        var legacy = PeerTransferV2Negotiation.NegotiateAsync(pair.A, legacyOptions, true, deadline.Token);
+        await Record.ExceptionAsync(() => Task.WhenAll(legacy, accepting).WaitAsync(deadline.Token));
+        Assert.IsType<InvalidDataException>(await Record.ExceptionAsync(() => accepting));
+        Assert.False(legacy.IsCompletedSuccessfully);
+        Assert.False(deadline.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(int.MaxValue)]
+    public async Task Invalid_local_transfer_limit_leaves_tls_stream_with_caller(int limit)
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), limit, deadline.Token));
+        Assert.True(pair.A.CanRead);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(int.MaxValue)]
+    public async Task Invalid_peer_transfer_limit_fails_negotiation(int limit)
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        await using var pair = await Pair.CreateAsync(deadline.Token);
+        var accepting = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        using MemoryStream payload = new();
+        using (BinaryWriter writer = new(payload, System.Text.Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write(pair.Id.ToByteArray()); writer.Write(2); writer.Write(Guid.NewGuid().ToByteArray());
+            writer.Write(2); writer.Write(2); writer.Write(4); writer.Write(16384); writer.Write((long)131072);
+            writer.Write((uint)7); writer.Write(4096);
+            foreach (string text in new[] { "a", "b", "fixture" })
+            {
+                byte[] bytes = System.Text.Encoding.UTF8.GetBytes(text);
+                writer.Write((ushort)bytes.Length); writer.Write(bytes);
+            }
+            writer.Write(limit);
+        }
+        await PeerTransferV2Wire.WriteAsync(pair.A, new(PeerTransferV2FrameKind.Hello, default, payload.ToArray()), 8192, deadline.Token);
+        Assert.IsType<InvalidDataException>(await Record.ExceptionAsync(() => accepting.WaitAsync(deadline.Token)));
+        Assert.False(pair.B.CanRead);
     }
 
     [Fact]
@@ -548,8 +643,8 @@ public sealed class ExperimentalPeerControlSessionTests
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
         await using var pair = await Pair.CreateAsync(deadline.Token);
-        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
-        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), deadline.Token);
+        var at = ExperimentalPeerTransferSession.ConnectAsync(pair.A, Options(pair.Id, "a", "b"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), ExperimentalPeerTransferSession.HardMaximumTransferBytes, deadline.Token);
+        var bt = ExperimentalPeerTransferSession.AcceptAsync(pair.B, Options(pair.Id, "b", "a"), (_, _, _) => ValueTask.FromResult(true), (_, _, _) => ValueTask.FromResult(true), ExperimentalPeerTransferSession.HardMaximumTransferBytes, deadline.Token);
         await Task.WhenAll(at, bt);
         await using var a = await at; await using var b = await bt;
         var sender = await a.OpenAsync(ReadOnlyMemory<byte>.Empty, 1, deadline.Token);

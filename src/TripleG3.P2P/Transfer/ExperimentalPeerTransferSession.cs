@@ -14,17 +14,26 @@ namespace TripleG3.P2P.Transfer;
 /// </remarks>
 public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
 {
+    /// <summary>Default transfer limit, retained for callers that do not opt in.</summary>
     public const int MaximumTransferBytes = 512 * 1024;
+    /// <summary>Largest configurable transfer limit; data is still streamed using bounded credits.</summary>
+    public const int HardMaximumTransferBytes = 2 * 1024 * 1024;
     public const int MaximumMetadataBytes = 4088;
     private const int FrameBytes = 16384;
     private const int Credits = 4;
     private readonly PeerTransferV2SessionCore core;
-    private ExperimentalPeerTransferSession(PeerTransferV2SessionCore core) => this.core = core;
+    private ExperimentalPeerTransferSession(PeerTransferV2SessionCore core, int localLimit)
+    {
+        this.core = core;
+        MaximumNegotiatedTransferBytes = Math.Min(localLimit, core.RemoteTransferBytes ?? throw new InvalidDataException("Missing transfer limit."));
+    }
 
     /// <summary>Nonsecret identifier shared by peers for this connection, not a durable identity.</summary>
     public Guid ConnectionId => core.ConnectionId;
     /// <summary>Maximum size of an outgoing data frame negotiated with the peer.</summary>
     public int MaximumSendChunkBytes => core.RemoteFrameBytes;
+    /// <summary>Maximum transfer length in either direction, the minimum of the two advertised limits.</summary>
+    public int MaximumNegotiatedTransferBytes { get; }
 
     /// <summary>Negotiates a transfer session on the TLS client side.</summary>
     /// <param name="stream">Authenticated, mutually authenticated, encrypted and signed client TLS stream.</param>
@@ -35,17 +44,31 @@ public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
     public static Task<ExperimentalPeerTransferSession> ConnectAsync(SslStream stream, PeerTransferSessionOptions options,
         Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
         Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, CancellationToken cancellationToken = default) =>
-        CreateAsync(stream, options, certificateAuthorizer, approveInbound, true, cancellationToken);
+        CreateAsync(stream, options, certificateAuthorizer, approveInbound, MaximumTransferBytes, true, cancellationToken);
+
+    /// <summary>Negotiates a client session with an explicit maximum inbound transfer length from 1 through 2 MiB.</summary>
+    /// <remarks>Both directions enforce the smaller of the peers' advertised limits.</remarks>
+    public static Task<ExperimentalPeerTransferSession> ConnectAsync(SslStream stream, PeerTransferSessionOptions options,
+        Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
+        Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, int maximumInboundTransferBytes, CancellationToken cancellationToken = default) =>
+        CreateAsync(stream, options, certificateAuthorizer, approveInbound, maximumInboundTransferBytes, true, cancellationToken);
 
     /// <summary>Negotiates a transfer session on the TLS server side, with the same authorization requirements as ConnectAsync.</summary>
     public static Task<ExperimentalPeerTransferSession> AcceptAsync(SslStream stream, PeerTransferSessionOptions options,
         Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
         Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, CancellationToken cancellationToken = default) =>
-        CreateAsync(stream, options, certificateAuthorizer, approveInbound, false, cancellationToken);
+        CreateAsync(stream, options, certificateAuthorizer, approveInbound, MaximumTransferBytes, false, cancellationToken);
+
+    /// <summary>Negotiates a server session with an explicit maximum inbound transfer length from 1 through 2 MiB.</summary>
+    /// <remarks>Both directions enforce the smaller of the peers' advertised limits.</remarks>
+    public static Task<ExperimentalPeerTransferSession> AcceptAsync(SslStream stream, PeerTransferSessionOptions options,
+        Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
+        Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, int maximumInboundTransferBytes, CancellationToken cancellationToken = default) =>
+        CreateAsync(stream, options, certificateAuthorizer, approveInbound, maximumInboundTransferBytes, false, cancellationToken);
 
     private static async Task<ExperimentalPeerTransferSession> CreateAsync(SslStream stream, PeerTransferSessionOptions options,
         Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> certificateAuthorizer,
-        Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, bool initiator, CancellationToken token)
+        Func<ReadOnlyMemory<byte>, int, CancellationToken, ValueTask<bool>> approveInbound, int maximumInboundTransferBytes, bool initiator, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(options);
@@ -53,23 +76,29 @@ public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(approveInbound);
         options.Validate();
         if (options.Authorizer is null) throw new ArgumentException("Host session authorization is required.", nameof(options));
+        if (maximumInboundTransferBytes is < 1 or > HardMaximumTransferBytes) throw new ArgumentOutOfRangeException(nameof(maximumInboundTransferBytes));
         var effective = options with { MaximumConcurrentTransfers = 2 };
         var config = new PeerTransferV2NegotiationOptions(effective, 2, Credits, FrameBytes, 2 * Credits * FrameBytes)
-        { CertificateAuthorizer = certificateAuthorizer, ConcurrentTransfers = true };
+        { CertificateAuthorizer = certificateAuthorizer, ConcurrentTransfers = true, ReceiveTransferBytes = maximumInboundTransferBytes };
+        TaskCompletionSource<int> negotiatedLimit = new(TaskCreationOptions.RunContinuationsAsynchronously);
         async ValueTask<bool> Approve(PeerTransferV2Id _, ReadOnlyMemory<byte> envelope, CancellationToken ct)
         {
-            if (!TryParse(envelope, out int length)) return false;
+            int limit = await negotiatedLimit.Task.WaitAsync(ct).ConfigureAwait(false);
+            if (!TryParse(envelope, limit, out int length)) return false;
             return await approveInbound(envelope[8..].ToArray(), length, ct).ConfigureAwait(false);
         }
-        return new(await PeerTransferV2SessionCore.CreateAsync(stream, config, initiator, Approve, token).ConfigureAwait(false));
+        var core = await PeerTransferV2SessionCore.CreateAsync(stream, config, initiator, Approve, token).ConfigureAwait(false);
+        var session = new ExperimentalPeerTransferSession(core, maximumInboundTransferBytes);
+        negotiatedLimit.SetResult(session.MaximumNegotiatedTransferBytes);
+        return session;
     }
 
-    private static bool TryParse(ReadOnlyMemory<byte> envelope, out int length)
+    private static bool TryParse(ReadOnlyMemory<byte> envelope, int limit, out int length)
     {
         length = 0;
         if (envelope.Length < 8 || !envelope.Span[..4].SequenceEqual("TGB2"u8)) return false;
         length = BinaryPrimitives.ReadInt32BigEndian(envelope.Span[4..8]);
-        return length is >= 0 and <= MaximumTransferBytes;
+        return length >= 0 && length <= limit;
     }
 
     /// <summary>Requests an outbound transfer. A rejected offer throws IOException.</summary>
@@ -79,7 +108,7 @@ public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
     public async Task<ExperimentalPeerTransferSender> OpenAsync(ReadOnlyMemory<byte> metadata, int length, CancellationToken cancellationToken = default)
     {
         if (metadata.Length > MaximumMetadataBytes) throw new ArgumentOutOfRangeException(nameof(metadata));
-        if (length is < 0 or > MaximumTransferBytes) throw new ArgumentOutOfRangeException(nameof(length));
+        if (length < 0 || length > MaximumNegotiatedTransferBytes) throw new ArgumentOutOfRangeException(nameof(length));
         byte[] envelope = new byte[8 + metadata.Length];
         "TGB2"u8.CopyTo(envelope);
         BinaryPrimitives.WriteInt32BigEndian(envelope.AsSpan(4, 4), length);
@@ -92,7 +121,7 @@ public sealed class ExperimentalPeerTransferSession : IAsyncDisposable
     {
         var transfer = await core.AcceptAsync(cancellationToken).ConfigureAwait(false);
         var envelope = transfer.Metadata;
-        if (!TryParse(envelope, out int length)) throw new InvalidDataException("Invalid transfer metadata.");
+        if (!TryParse(envelope, MaximumNegotiatedTransferBytes, out int length)) throw new InvalidDataException("Invalid transfer metadata.");
         return new(transfer, envelope[8..].ToArray(), length);
     }
     /// <summary>Sends a bounded opaque control message; success confirms only a local write.</summary>

@@ -40,6 +40,7 @@ internal sealed class PeerTransferV2SessionCore : IAsyncDisposable
 
     internal Guid ConnectionId => negotiated.State.Epoch;
     internal int RemoteFrameBytes => negotiated.RemoteFrameBytes;
+    internal int? RemoteTransferBytes => negotiated.RemoteTransferBytes;
 
     internal static async Task<PeerTransferV2SessionCore> CreateAsync(SslStream stream, PeerTransferV2NegotiationOptions options, bool initiator, Func<PeerTransferV2Id, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>> approveInbound, CancellationToken token)
     {

@@ -12,6 +12,7 @@ internal sealed record PeerTransferV2NegotiationOptions(
     internal Func<PeerTransferSessionHello, ReadOnlyMemory<byte>, CancellationToken, ValueTask<bool>>? CertificateAuthorizer { get; init; }
     internal int ReceiveControlBytes { get; init; } = 4096;
     internal bool ConcurrentTransfers { get; init; }
+    internal int? ReceiveTransferBytes { get; init; }
     // Internal synchronization probes for deterministic transport-race tests.
     internal Func<PeerTransferV2Frame, CancellationToken, ValueTask>? AfterFrameWrite { get; init; }
     internal Action? OpenReadObserver { get; init; }
@@ -19,7 +20,7 @@ internal sealed record PeerTransferV2NegotiationOptions(
 
 internal sealed record PeerTransferV2Negotiated(
     PeerTransferV2State State, int RemoteCredits, int RemoteFrameBytes, long RemoteBudgetBytes,
-    int RemoteMaximumActiveTransfers, int RemoteSequenceWindow, int RemoteControlBytes);
+    int RemoteMaximumActiveTransfers, int RemoteSequenceWindow, int RemoteControlBytes, int? RemoteTransferBytes);
 
 // Unregistered foundation. The host must validate and bind the TLS peer certificate to the intended
 // remote device; IsMutuallyAuthenticated and authorizer-supplied IDs do not prove that binding.
@@ -33,10 +34,11 @@ internal static class PeerTransferV2Negotiation
     private const int MaximumHandshakePayload = 8192;
     private const uint SessionControlCapability = 1;
     private const uint ConcurrentTransfersCapability = 2;
+    private const uint TransferLimitCapability = 4;
     internal const int MaximumControlBytes = 4096;
     private const int MaximumTextBytes = 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-    private sealed record Hello(Guid SessionId, string Sender, string Receiver, string Grant, PeerTransferV2Offer Offer, int Credits, int FrameBytes, long Budget, uint Capabilities, int ControlBytes);
+    private sealed record Hello(Guid SessionId, string Sender, string Receiver, string Grant, PeerTransferV2Offer Offer, int Credits, int FrameBytes, long Budget, uint Capabilities, int ControlBytes, int? TransferBytes);
 
     internal static async Task<PeerTransferV2Negotiated> NegotiateAsync(
         SslStream stream, PeerTransferV2NegotiationOptions options, bool initiator, CancellationToken cancellationToken = default)
@@ -51,13 +53,14 @@ internal static class PeerTransferV2Negotiation
             throw new ArgumentException("A mutually authenticated TLS stream with the correct role is required.", nameof(stream));
         try
         {
-            uint capabilities = SessionControlCapability | (options.ConcurrentTransfers ? ConcurrentTransfersCapability : 0);
-            ValidateLimits(options.SequenceWindow, options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, capabilities, options.ReceiveControlBytes);
+            uint capabilities = SessionControlCapability | (options.ConcurrentTransfers ? ConcurrentTransfersCapability : 0) |
+                (options.ReceiveTransferBytes.HasValue ? TransferLimitCapability : 0);
+            ValidateLimits(options.SequenceWindow, options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, capabilities, options.ReceiveControlBytes, options.ReceiveTransferBytes);
             using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(options.Session.HandshakeTimeout);
             var local = new Hello(options.Session.SessionId, options.Session.LocalDeviceId, options.Session.RemoteDeviceId,
                 options.Session.SessionGrant, new PeerTransferV2Offer(2, Guid.NewGuid(), options.Session.MaximumConcurrentTransfers, options.SequenceWindow),
-                options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, capabilities, options.ReceiveControlBytes);
+                options.ReceiveCredits, options.ReceiveFrameBytes, options.ReceiveBudgetBytes, capabilities, options.ReceiveControlBytes, options.ReceiveTransferBytes);
             byte[] localPayload = Encode(local);
             Hello remote;
             byte[] initiatorPayload, acceptorPayload;
@@ -102,7 +105,7 @@ internal static class PeerTransferV2Negotiation
                 VerifyTranscript(transcript, await Receive(stream, PeerTransferV2FrameKind.Confirm, timeout.Token).ConfigureAwait(false));
                 await Send(stream, PeerTransferV2FrameKind.ConfirmReply, transcript, timeout.Token).ConfigureAwait(false);
             }
-            return new(state, remote.Credits, remote.FrameBytes, remote.Budget, remote.Offer.MaximumActiveTransfers, remote.Offer.SequenceWindow, remote.ControlBytes);
+            return new(state, remote.Credits, remote.FrameBytes, remote.Budget, remote.Offer.MaximumActiveTransfers, remote.Offer.SequenceWindow, remote.ControlBytes, remote.TransferBytes);
         }
         catch
         {
@@ -119,17 +122,21 @@ internal static class PeerTransferV2Negotiation
             !string.Equals(remote.Receiver, options.Session.LocalDeviceId, StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(remote.Grant) || remote.Offer.Version != 2 || remote.Offer.Nonce == Guid.Empty || remote.Offer.MaximumActiveTransfers is < 1 or > 1024)
             throw new InvalidDataException("Invalid v2 peer hello.");
-        ValidateLimits(remote.Offer.SequenceWindow, remote.Credits, remote.FrameBytes, remote.Budget, remote.Capabilities, remote.ControlBytes);
-        uint expected = SessionControlCapability | (options.ConcurrentTransfers ? ConcurrentTransfersCapability : 0);
+        ValidateLimits(remote.Offer.SequenceWindow, remote.Credits, remote.FrameBytes, remote.Budget, remote.Capabilities, remote.ControlBytes, remote.TransferBytes);
+        uint expected = SessionControlCapability | (options.ConcurrentTransfers ? ConcurrentTransfersCapability : 0) |
+            (options.ReceiveTransferBytes.HasValue ? TransferLimitCapability : 0);
         if (remote.Capabilities != expected || (options.ConcurrentTransfers &&
             (remote.Offer.MaximumActiveTransfers != 2 || remote.Offer.SequenceWindow < 2 ||
              remote.Budget < (long)remote.Offer.MaximumActiveTransfers * remote.Credits * remote.FrameBytes)))
             throw new InvalidDataException("Incompatible concurrent-transfer limits.");
     }
 
-    private static void ValidateLimits(int window, int credits, int frameBytes, long budget, uint capabilities, int controlBytes)
+    private static void ValidateLimits(int window, int credits, int frameBytes, long budget, uint capabilities, int controlBytes, int? transferBytes)
     {
-        if (capabilities is not (SessionControlCapability or (SessionControlCapability | ConcurrentTransfersCapability)) || controlBytes is < 1 or > MaximumControlBytes || window is < 1 or > 1024 || credits is < 1 or > 1024 || frameBytes is < 1 or > PeerTransferV2Wire.HardMaximumPayloadBytes || budget < (long)credits * frameBytes)
+        if (capabilities is not (SessionControlCapability or (SessionControlCapability | ConcurrentTransfersCapability) or (SessionControlCapability | ConcurrentTransfersCapability | TransferLimitCapability)) ||
+            ((capabilities & TransferLimitCapability) != 0) != transferBytes.HasValue ||
+            (transferBytes.HasValue && transferBytes is < 1 or > ExperimentalPeerTransferSession.HardMaximumTransferBytes) ||
+            controlBytes is < 1 or > MaximumControlBytes || window is < 1 or > 1024 || credits is < 1 or > 1024 || frameBytes is < 1 or > PeerTransferV2Wire.HardMaximumPayloadBytes || budget < (long)credits * frameBytes)
             throw new InvalidDataException("Invalid v2 receive limits.");
     }
 
@@ -150,6 +157,7 @@ internal static class PeerTransferV2Negotiation
         WriteText(writer, hello.Sender);
         WriteText(writer, hello.Receiver);
         WriteText(writer, hello.Grant);
+        if (hello.TransferBytes.HasValue) writer.Write(hello.TransferBytes.Value);
         return output.ToArray();
     }
 
@@ -167,8 +175,9 @@ internal static class PeerTransferV2Negotiation
             uint capabilities = reader.ReadUInt32();
             int controlBytes = reader.ReadInt32();
             string sender = ReadText(reader), receiver = ReadText(reader), grant = ReadText(reader);
+            int? transferBytes = (capabilities & TransferLimitCapability) != 0 ? reader.ReadInt32() : null;
             if (input.Position != input.Length) throw new InvalidDataException("Unexpected v2 hello trailing bytes.");
-            return new(session, sender, receiver, grant, new(version, nonce, capacity, window), credits, frameBytes, budget, capabilities, controlBytes);
+            return new(session, sender, receiver, grant, new(version, nonce, capacity, window), credits, frameBytes, budget, capabilities, controlBytes, transferBytes);
         }
         catch (Exception error) when (error is EndOfStreamException or DecoderFallbackException or ArgumentException)
         {
