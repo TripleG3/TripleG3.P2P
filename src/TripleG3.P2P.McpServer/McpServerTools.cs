@@ -17,6 +17,8 @@ public static class McpServerTools
         connectedDeviceHub = new[] { "in-memory membership", "direct routing", "fan-out", "route revocation", "live-session control" },
         fileTransfer = new[] { "direct TCP peer-to-peer", "receiver consent", "SHA-256", "cancellation", "progress", "bounded streaming" },
         peerTransfer = new[] { "reusable session", "multiplexed transfers", "raw text", "file", "query", "cancellation acknowledgement", "heartbeat" },
+        authenticatedSessions = "mutual TLS with host authorization and certificate binding; experimental v2 control and transfers",
+        maui = "optional TripleG3.P2P.Maui lifecycle supervisor and experimental Android foreground service; native behavior not device-qualified",
         audio = "Opus frames over RTP",
         video = "experimental H.264 over RTP",
         notifications = "in-process device routing and platform projection",
@@ -38,7 +40,7 @@ public static class McpServerTools
         if (!IPAddress.TryParse(remoteAddress, out _)) errors.Add("Remote address is not a valid IP address.");
         if (localPort is < 1 or > 65535) errors.Add("Local port must be between 1 and 65535.");
         if (remotePort is < 1 or > 65535) errors.Add("Remote port must be between 1 and 65535.");
-        if (!Enum.TryParse<TripleG3.P2P.Core.SerializationProtocol>(serializationProtocol, true, out _)) errors.Add("Unknown serialization protocol.");
+        if (!Enum.TryParse<TripleG3.P2P.Core.SerializationProtocol>(serializationProtocol, true, out var parsedProtocol) || !Enum.IsDefined(parsedProtocol)) errors.Add("Unknown serialization protocol.");
         return new { valid = errors.Count == 0, errors };
     }
 
@@ -153,7 +155,7 @@ public static class McpServerTools
         [Description("Direction: Send, Receive, or Bidirectional.")] string direction = "Bidirectional")
     {
         if (string.IsNullOrWhiteSpace(streamKind)) throw new ArgumentException("A stream kind is required.", nameof(streamKind));
-        if (!Enum.TryParse<TripleG3.P2P.Hubs.LiveStreamDirection>(direction, true, out var parsedDirection))
+        if (!Enum.TryParse<TripleG3.P2P.Hubs.LiveStreamDirection>(direction, true, out var parsedDirection) || !Enum.IsDefined(parsedDirection))
         {
             throw new ArgumentException("Direction must be Send, Receive, or Bidirectional.", nameof(direction));
         }
@@ -181,8 +183,10 @@ public static class McpServerTools
 
     [McpServerTool(Name = "p2p_generate_peer_transfer_session_workflow"), Description("Generates a reusable multiplexed peer-transfer session workflow for host-owned payloads.")]
     public static string GeneratePeerTransferSessionWorkflow() => """
-    IPeerTransferSession session = await sessionFactory.ConnectAsync(
-        remoteEndPoint,
+    // The host establishes mutually authenticated TLS and validates the certificate
+    // against the expected peer before passing the stream to the session factory.
+    await using IPeerTransferSession session = await sessionFactory.ConnectAuthenticatedAsync(
+        authenticatedStream,
         new PeerTransferSessionOptions(sessionId, localDeviceId, remoteDeviceId, sessionGrant)
         {
             Authorizer = authorizer

@@ -4,7 +4,7 @@
 
 ## Installation
 
-After publication, add the package to a .NET 11 MAUI application with `dotnet add package TripleG3.P2P.Maui`. NuGet also resolves the matching `TripleG3.P2P` core dependency. Until it is published, the project can be referenced directly or packed into a local NuGet feed.
+Add the published package to a .NET 11 MAUI application with `dotnet add package TripleG3.P2P.Maui`. NuGet also resolves its declared `TripleG3.P2P` core dependency. If the desired version is not yet available on NuGet.org, reference the project directly or use a locally packed package feed.
 
 ## Application-owned sessions
 

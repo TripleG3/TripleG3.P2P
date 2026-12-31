@@ -1,5 +1,16 @@
 # TripleG3.P2P
 
+.NET peer-to-peer building blocks for messaging, file transfer, media transport, and in-memory routing. Choose a package and follow its host responsibilities before connecting peers:
+
+| Component | Purpose | Target / status |
+|---|---|---|
+| `TripleG3.P2P` | UDP/TCP messaging, file and peer transfers, RTP media, and hubs | .NET 10; v2 peer sessions and video are experimental |
+| `TripleG3.P2P.Maui` | Opt-in lifecycle supervision and Android foreground-service integration | .NET 11; native background behavior is not device-qualified |
+| `TripleG3.P2P.SqlServer` | Optional server-side authority, delivery ledger, and recipient storage | .NET 10; trusted server use only |
+| [MCP server](src/TripleG3.P2P.McpServer/README.md) | Local stdio guidance and code generation | Separate executable; not part of the core package |
+
+**Security boundary:** the host owns peer identity, discovery, consent, authorization, secure channel selection, and application-level delivery guarantees. Ordinary serial buses and placeholder media ciphers do not provide authenticated encryption or NAT traversal.
+
 **Experimental host-attested v2 channels:** `TrustedPeerChannel` and the `ConnectTrustedAsync`/`AcceptTrustedAsync` entry points on both experimental sessions allow a trusted host to provide an already mutually authenticated, confidential, integrity-protected duplex `Stream` and the actual remote DER certificate from that exact connection. This is an explicit host trust boundary: the library cannot verify these transport properties or prevent a dishonest caller from attesting to an insecure channel. Never derive evidence from v2 hello fields or other wire claims. The host must authenticate proof of possession and validate the certificate chain or applicable trust policy, bind the certificate to the expected peer in the mandatory certificate authorizer, and authorize the session on both sides. Evidence is copied and parsed, but parsing is not trust validation. The role must match the connection; each channel is consumed once. Constructor and session argument/role failures leave ownership with the host; after admission, handshake failure, cancellation or session disposal closes the stream. Hosts must not use it concurrently. The host stream must support prompt, repeat-safe disposal that interrupts and releases pending reads, writes and flushes even if they ignore cancellation; otherwise handshake timeout or session teardown can hang. During negotiation cancellation or timeout actively disposes the owned stream and waits for I/O and callbacks to finish; callbacks must also honor cancellation promptly. On successful handoff the handshake's cancellation registration is removed, so later cancellation of that handshake token does not close the session. Existing `SslStream` entry points retain their TLS checks and ownership semantics; neither path falls back to v1. Loopback tests use a trusted wrapper around mutually authenticated .NET TLS; they do not qualify Android JSSE or any other native adapter.
 
 
@@ -11,9 +22,9 @@ The optional [`TripleG3.P2P.Maui` project](src/TripleG3.P2P.Maui/README.md) prov
 
 The main-branch `.github\workflows\nuget-publish.yml` release builds, tests and validates the core, optional SQL Server, and MAUI packages before publishing with NuGet Trusted Publishing. Its patch version is the workflow run number plus 25, preserving the sequence after the workflow rename; it fails if the candidate is not newer than the latest stable version of any already-published package. The GitHub `nuget` environment must exist and `NUGET_USER` must be a repository, environment or authorized organization variable containing the nuget.org profile name for the policy (not an email or API key). Configure the NuGet policy for `TripleG3/TripleG3.P2P`, workflow `nuget-publish.yml`, environment `nuget`, and scopes permitting `TripleG3.P2P`, `TripleG3.P2P.SqlServer`, and `TripleG3.P2P.Maui`, including first publication. The workflow requests `id-token: write` and exchanges it through `NuGet/login` for a short-lived key; a successful build or core push alone does not prove all packages were published. Do not remove an old API-key secret until the trusted publisher has been verified.
 
-Once the MAUI package has been published, install it with `dotnet add package TripleG3.P2P.Maui`. It targets .NET 11 and pulls in the matching core package. Its Android foreground service is experimental and not yet device-qualified.
+Install the MAUI integration with `dotnet add package TripleG3.P2P.Maui` when the desired version is available. It targets .NET 11 and declares a core-package dependency. Its Android foreground service is experimental and not yet device-qualified.
 
-Before a first publication, verify the package locally with `dotnet pack -c Release -o ./artifacts` and inspect it; the release workflow also runs its package-consumer validation.
+Before first publication, pack the intended project explicitly (for example, `dotnet pack src/TripleG3.P2P.Maui/TripleG3.P2P.Maui.csproj -c Release -o ./artifacts`) and inspect the package. The release workflow also builds clean package consumers.
 
 ## Authenticated peer transfer sessions
 
@@ -661,11 +672,11 @@ The MCP server is a separate executable and is not included in the NuGet package
 dotnet run --project src/TripleG3.P2P.McpServer/TripleG3.P2P.McpServer.csproj --no-launch-profile
 ```
 
-VS Code integration is configured in `.vscode/mcp.json`.
+The repository's `.mcp.json` does not configure this server. To use it in VS Code, add a local stdio server entry as described in the [MCP server guide](src/TripleG3.P2P.McpServer/README.md).
 
 ### Versioning & CI
 
-The release workflow derives `Major.Minor.RunNumber` from the project version and publishes the package when a push reaches `main`. Set the repository `NUGET_API_KEY` secret before enabling publishing. Local packages can be created with `dotnet pack src/TripleG3.P2P/TripleG3.P2P.csproj -c Release`.
+The release workflow runs on pushes to `main`, derives the patch version from the workflow run number plus 25, validates the packages, and uses NuGet Trusted Publishing. See [NuGet publishing](#nuget-publishing) for policy and account requirements. To build a local core package, run `dotnet pack src/TripleG3.P2P/TripleG3.P2P.csproj -c Release`.
 
 ---
 

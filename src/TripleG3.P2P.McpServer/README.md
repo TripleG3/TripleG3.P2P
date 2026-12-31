@@ -5,7 +5,7 @@ A local .NET 10 stdio MCP server that gives AI models structured guidance and co
 ## Exposed capabilities
 
 - Tools for complete capability discovery, protocol and connected-device option validation, message-contract generation, connected-device and live-session workflows, file transfer, reusable peer-transfer sessions, and DI guidance.
-- Resources for API, transport, security, connected-device membership, live-session control, and transfer protocols.
+- Resources for API, transport, security, connected-device membership, live-session control, transfer protocols, and MAUI lifecycle integration.
 - Prompts for topology design, connected-device hubs, live sessions, peer file transfer, and connection troubleshooting.
 - The server is built with the official `ModelContextProtocol` C# SDK.
 
@@ -21,7 +21,21 @@ From the repository root:
 dotnet run --project src/TripleG3.P2P.McpServer/TripleG3.P2P.McpServer.csproj --no-launch-profile
 ```
 
-VS Code configuration is in `.vscode/mcp.json`. The MCP C# SDK is documented in the [official SDK documentation](https://csharp.sdk.modelcontextprotocol.io/).
+To configure VS Code, add a stdio server entry to your workspace's `.vscode/mcp.json` (create the file if needed):
+
+```json
+{
+  "servers": {
+    "tripleg3-p2p": {
+      "type": "stdio",
+      "command": "dotnet",
+      "args": ["run", "--project", "${workspaceFolder}/src/TripleG3.P2P.McpServer/TripleG3.P2P.McpServer.csproj", "--no-launch-profile"]
+    }
+  }
+}
+```
+
+This example assumes the repository root is open as the VS Code workspace. The repository's root `.mcp.json` configures a different server; it does not configure `tripleg3-p2p`. The MCP C# SDK is documented in the [official SDK documentation](https://csharp.sdk.modelcontextprotocol.io/).
 
 ## Available tools
 
@@ -37,6 +51,6 @@ VS Code configuration is in `.vscode/mcp.json`. The MCP C# SDK is documented in 
 
 ## Available resources and prompts
 
-Resources include API reference, transport comparison, security guidance, connected-device hub boundaries, live-session control, and file/peer-transfer protocols. Prompts include topology design, connected-device integration, live-session design, peer file-transfer implementation, and connection troubleshooting.
+Resources include API reference, transport comparison, security guidance, connected-device hub boundaries, live-session control, file/peer-transfer protocols, and `p2p://maui-lifecycle`. Prompts include topology design, connected-device integration, live-session design, peer file-transfer implementation, and connection troubleshooting. The MAUI resource supplies guidance only: the server does not depend on the MAUI package or start its services.
 
 All generated configuration uses explicit endpoints and bounded limits. Network probing, listener creation, file writes, and project edits remain outside the server's default capability boundary.

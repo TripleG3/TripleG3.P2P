@@ -20,6 +20,26 @@ public sealed class McpServerToolsTests
         Assert.Contains("Opus", json, StringComparison.Ordinal);
         Assert.Contains("H.264", json, StringComparison.Ordinal);
         Assert.Contains("multiplexed transfers", json, StringComparison.Ordinal);
+        Assert.Contains("TripleG3.P2P.Maui", json, StringComparison.Ordinal);
+        Assert.Contains("not device-qualified", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Peer_Transfer_Workflow_Uses_Authenticated_Session()
+    {
+        string generated = Assert.IsType<string>(Invoke("GeneratePeerTransferSessionWorkflow"));
+        Assert.Contains("ConnectAuthenticatedAsync", generated, StringComparison.Ordinal);
+        Assert.Contains("await using", generated, StringComparison.Ordinal);
+        Assert.DoesNotContain("sessionFactory.ConnectAsync", generated, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("999")]
+    [InlineData("-1")]
+    public void Protocol_Validator_Rejects_Undefined_Numeric_Serializer(string serializer)
+    {
+        object result = Invoke("ValidateProtocolConfiguration", "udp", "127.0.0.1", 1000, "127.0.0.1", 1001, serializer)!;
+        Assert.Contains("\"valid\":false", JsonSerializer.Serialize(result), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
