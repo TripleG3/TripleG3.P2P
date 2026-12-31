@@ -9,7 +9,7 @@
 | `TripleG3.P2P.SqlServer` | Optional server-side authority, delivery ledger, and recipient storage | .NET 11; trusted server use only |
 | [MCP server](src/TripleG3.P2P.McpServer/README.md) | Local stdio guidance and code generation | Separate executable; not part of the core package |
 
-**Framework compatibility:** Version 2 targets only .NET 11 for core and SQL Server. This is a breaking change for .NET 10 consumers: retarget to .NET 11 or remain on a compatible 1.x package.
+**Framework compatibility:** Version 2 targets only .NET 11 for core and SQL Server. This is a breaking change for .NET 10 consumers: retarget to .NET 11 or remain on a compatible 1.x package. Microsoft Extensions and BCL references use version 11; some dependency packages still ship lower-TFM assets compatible with .NET 11. Third-party SQL, MCP and test packages use their own versioning and compatible targets.
 
 **Security boundary:** the host owns peer identity, discovery, consent, authorization, secure channel selection, and application-level delivery guarantees. Ordinary serial buses and placeholder media ciphers do not provide authenticated encryption or NAT traversal.
 
