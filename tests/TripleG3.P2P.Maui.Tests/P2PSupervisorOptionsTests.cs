@@ -123,6 +123,26 @@ public sealed class P2PSupervisorOptionsTests
     }
 
     [Fact]
+    public async Task RetryUsesInjectedTimeInsteadOfWallClock()
+    {
+        var clock = new P2PManualTimeProvider();
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        await using var supervisor = new P2PSessionSupervisor(_ =>
+        {
+            if (Interlocked.Increment(ref calls) == 2) { second.TrySetResult(); return Task.FromResult(P2PSessionResult.Complete); }
+            return Task.FromResult(P2PSessionResult.Retry);
+        }, new P2PSupervisorOptions { TimeProvider = clock, InitialRetryDelay = TimeSpan.FromSeconds(10) });
+        await supervisor.StartAsync();
+        await clock.TimerCreated.Task.WaitAsync(Deadline);
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.False(second.Task.IsCompleted);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await second.Task.WaitAsync(Deadline);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
     public async Task RetryPolicyAndSafeDiagnosticsAreOptIn()
     {
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
