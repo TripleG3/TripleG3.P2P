@@ -151,19 +151,6 @@ try {
         $symbolArchive.Dispose()
     }
 
-    $assembly = [System.Reflection.Assembly]::LoadFile($assemblyPath)
-    $informationalVersionAttribute = [System.Reflection.CustomAttributeExtensions]::GetCustomAttribute(
-        $assembly,
-        [System.Reflection.AssemblyInformationalVersionAttribute])
-
-    if ($null -eq $informationalVersionAttribute) {
-        throw 'Package assembly does not define AssemblyInformationalVersionAttribute.'
-    }
-
-    if ($informationalVersionAttribute.InformationalVersion -ne $ExpectedVersion) {
-        throw "Assembly informational version '$($informationalVersionAttribute.InformationalVersion)' does not match '$ExpectedVersion'."
-    }
-
     $consumerDirectory = Join-Path $temporaryDirectory 'consumer'
     New-Item -ItemType Directory -Path $consumerDirectory | Out-Null
 
@@ -177,6 +164,11 @@ try {
     <add key="local" value="$packageSource" />
     <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
   </packageSources>
+  <packageSourceMapping>
+    <clear />
+    <packageSource key="local"><package pattern="TripleG3.P2P" /></packageSource>
+    <packageSource key="nuget.org"><package pattern="Microsoft.*" /><package pattern="System.*" /></packageSource>
+  </packageSourceMapping>
 </configuration>
 "@)
 
@@ -199,10 +191,13 @@ try {
     $consumerProgram = Join-Path $consumerDirectory 'Program.cs'
     [System.IO.File]::WriteAllText($consumerProgram, @"
 using System.Net;
+using System.Reflection;
 using TripleG3.P2P.Attributes;
 using TripleG3.P2P.Core;
 using TripleG3.P2P.Hubs;
 
+var version = typeof(ProtocolConfiguration).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+if (version != "$ExpectedVersion") throw new InvalidOperationException("The package assembly informational version is invalid.");
 var configuration = new ProtocolConfiguration
 {
     LocalPort = 9000,
@@ -239,8 +234,14 @@ public sealed record PackageConsumerMessage([property: P2PProperty(1)] string Te
 public sealed record PackageConsumerEvent([property: P2PProperty(1)] bool Enabled);
 "@)
 
-    Invoke-Dotnet -Arguments @('restore', $consumerProject, '--configfile', $consumerNuGetConfig)
-    Invoke-Dotnet -Arguments @('build', $consumerProject, '--configuration', 'Release', '--no-restore', '--warnaserror')
+    $originalPackages = $env:NUGET_PACKAGES
+    try {
+        $env:NUGET_PACKAGES = Join-Path $temporaryDirectory 'packages'
+        Invoke-Dotnet -Arguments @('restore', $consumerProject, '--configfile', $consumerNuGetConfig)
+        Invoke-Dotnet -Arguments @('build', $consumerProject, '--configuration', 'Release', '--no-restore', '--warnaserror')
+        Invoke-Dotnet -Arguments @('run', '--project', $consumerProject, '--configuration', 'Release', '--no-build', '--no-restore')
+    }
+    finally { $env:NUGET_PACKAGES = $originalPackages }
 
     Write-Host "Validated package $($package.Name) and a clean package consumer."
 }
