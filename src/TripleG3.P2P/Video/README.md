@@ -2,7 +2,7 @@
 
 Experimental, DI-friendly H.264 over RTP for .NET 10. The canonical public API is in `TripleG3.P2P.Video`; low-level packet types remain under `TripleG3.P2P.Video.Rtp`. This subsystem is included in the core package but should be treated as experimental and is not a general-purpose WebRTC implementation.
 
-## Stable Entry Points
+## Public entry points
 
 ```csharp
 public readonly struct EncodedAccessUnit : IDisposable
@@ -145,7 +145,7 @@ Low-level `RtpPacket`, `H264RtpPacketizer`, `H264RtpDepacketizer`, and RTCP help
 
 ## Test Coverage
 
-The repository targets `net10.0`. Unit tests cover deterministic in-process behavior:
+The core library targets `net10.0`; the optional MAUI integration targets .NET 11. Unit tests cover deterministic in-process behavior:
 
 - exact single-NAL and FU-A byte reconstruction;
 - authenticated cipher overhead and tamper rejection;
@@ -153,7 +153,7 @@ The repository targets `net10.0`. Unit tests cover deterministic in-process beha
 - SSRC and payload-type filtering;
 - bounded oversized-frame rejection;
 
-Manual integration tests cover:
+Automated integration tests cover:
 
 - receiver start, stop, and restart;
 - complete DI resolution and UDP frame transfer;

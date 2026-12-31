@@ -1,6 +1,6 @@
 # Android synthetic P2P fixture
 
-This separate Android test app references the platform-neutral `TripleG3.P2P` project. It uses only synthetic values and loopback networking; it does not access accounts, Alice QA storage or device contacts. It leaves its uniquely named synthetic recipient files in its own app storage.
+This separate Android test app references the platform-neutral `TripleG3.P2P` project. Its default checks use synthetic values and loopback networking; optional peer checks use a direct LAN connection. It does not access accounts, Alice QA storage or device contacts. It leaves its uniquely named synthetic recipient files in its own app storage. This is a native Android fixture, not a MAUI app: it does not exercise the `TripleG3.P2P.Maui` foreground service or window lifecycle.
 
 The fixture displays packaged Alice artwork and a status panel; the spinner is visible only while a test is running, and the final result or permission denial remains visible. The artwork is reused from Project Alice. The fixture checks local state/receipt reopen, two independent same-device mutual-TLS control sessions, typed messages and cancellation of a pending read. It uses a synthetic in-process fence and exportable test certificate, not protected device keys. The optional `host`, `port` and `pin` intent extras run a direct LAN client against `TripleG3.P2P.Android.PeerFixture`; that desktop listener uses synthetic trust and must run only on a trusted test network. The fixture does not establish host migration, native app integration, crash/power-loss durability or production authorization.
 
@@ -8,10 +8,12 @@ On 2026-12-29 the Debug arm64 fixture passed `PASS-2` on the owner's Pixel 10 Pr
 
 On 2026-12-29 the artwork/status update built without warnings and was installed in place on the idle Pixel with matching signer and installed APK hash `ED845B0AB5E769B8EEA2289562088313F9D7C0AB3311288CA2EE87E2E69E35C6`; a fresh same-device run returned `PASS-2`. The updated screen's rendered layout and contrast were not inspected; this is not a new cross-device test.
 
-Build from the repository root using the workspace's bounded-command wrapper:
+Build from the repository root with the .NET 11 Android workload installed:
 
 ```powershell
-& D:\TripleG3\Alice\TripleG3.Alice.Core\scripts\testing\Invoke-BoundedCommand.ps1 -FilePath dotnet -Arguments @('build','tests\TripleG3.P2P.Android.Fixture\TripleG3.P2P.Android.Fixture.csproj','-c','Debug','-f','net11.0-android','-p:RuntimeIdentifier=android-arm64','-warnaserror','-m:1') -TimeoutSeconds 540
+dotnet build tests\TripleG3.P2P.Android.Fixture\TripleG3.P2P.Android.Fixture.csproj -c Debug -f net11.0-android -p:RuntimeIdentifier=android-arm64 -warnaserror -m:1
 ```
+
+Use the app's actual target ABI when deploying; this command builds the fixture's configured arm64 APK.
 
 Installation and launch require an explicitly authorized, idle target. Never uninstall or clear retained QA data; verify the separate application ID and signer before updating an existing fixture. On Android 17 when targeting API 37, the fixture requests local-network access at runtime; honor denial or revocation. `files/result.txt` contains `RUNNING-2`, `PASS-2`, `PASS-PEER`, a denial or a sanitized failure type; corroborate the result with the independently completed peer.
