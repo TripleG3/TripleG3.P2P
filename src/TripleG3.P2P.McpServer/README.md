@@ -1,6 +1,6 @@
 # TripleG3.P2P MCP Server
 
-A local .NET 10 stdio MCP server that gives AI models structured guidance and code-generation tools for `TripleG3.P2P`.
+A local .NET 11 stdio MCP server that gives AI models structured guidance and code-generation tools for `TripleG3.P2P`.
 
 ## Exposed capabilities
 

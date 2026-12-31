@@ -4,10 +4,12 @@
 
 | Component | Purpose | Target / status |
 |---|---|---|
-| `TripleG3.P2P` | UDP/TCP messaging, file and peer transfers, RTP media, and hubs | .NET 10; v2 peer sessions and video are experimental |
+| `TripleG3.P2P` | UDP/TCP messaging, file and peer transfers, RTP media, and hubs | .NET 11; v2 peer sessions and video are experimental |
 | `TripleG3.P2P.Maui` | Opt-in lifecycle supervision, Android foreground service, and Windows process-owned operation | .NET 11; native background behavior is not device-qualified |
-| `TripleG3.P2P.SqlServer` | Optional server-side authority, delivery ledger, and recipient storage | .NET 10; trusted server use only |
+| `TripleG3.P2P.SqlServer` | Optional server-side authority, delivery ledger, and recipient storage | .NET 11; trusted server use only |
 | [MCP server](src/TripleG3.P2P.McpServer/README.md) | Local stdio guidance and code generation | Separate executable; not part of the core package |
+
+**Framework compatibility:** Version 2 targets only .NET 11 for core and SQL Server. This is a breaking change for .NET 10 consumers: retarget to .NET 11 or remain on a compatible 1.x package.
 
 **Security boundary:** the host owns peer identity, discovery, consent, authorization, secure channel selection, and application-level delivery guarantees. Ordinary serial buses and placeholder media ciphers do not provide authenticated encryption or NAT traversal.
 
@@ -16,11 +18,11 @@
 
 ## MAUI lifecycle integration
 
-The optional [`TripleG3.P2P.Maui` project](src/TripleG3.P2P.Maui/README.md) provides an opt-in session supervisor, multi-window lifecycle tracking, an experimental Android foreground-service wrapper, and a process-owned Windows session with power-transition handling. The host owns peer authentication and session logic. Native Android and Windows background behavior is not yet device-qualified; see the integration guide for setup and limitations.
+The optional [`TripleG3.P2P.Maui` project](src/TripleG3.P2P.Maui/README.md) provides an opt-in session supervisor, bounded multi-peer orchestration, network-change hints, multi-window lifecycle tracking, an experimental Android foreground-service wrapper, and a process-owned Windows session with power-transition handling. The platform-neutral `OwnedDuplexStream` can help hosts interrupt and drain owned I/O without asserting trust. The host owns peer authentication and session logic. Native Android and Windows background behavior is not yet device-qualified; see the integration guide for setup and limitations.
 
 ## NuGet publishing
 
-The main-branch `.github\workflows\nuget-publish.yml` release builds, tests and validates the core, optional SQL Server, and MAUI packages before publishing with NuGet Trusted Publishing. Its patch version is the workflow run number plus 25, preserving the sequence after the workflow rename; it fails if the candidate is not newer than the latest stable version of any already-published package. The GitHub `nuget` environment must exist and `NUGET_USER` must be a repository, environment or authorized organization variable containing the nuget.org profile name for the policy (not an email or API key). Configure the NuGet policy for `TripleG3/TripleG3.P2P`, workflow `nuget-publish.yml`, environment `nuget`, and scopes permitting `TripleG3.P2P`, `TripleG3.P2P.SqlServer`, and `TripleG3.P2P.Maui`, including first publication. The workflow requests `id-token: write` and exchanges it through `NuGet/login` for a short-lived key; a successful build or core push alone does not prove all packages were published. Do not remove an old API-key secret until the trusted publisher has been verified.
+The main-branch `.github\workflows\nuget-publish.yml` release builds, tests and validates the core, optional SQL Server, and MAUI packages before publishing with NuGet Trusted Publishing. Version 2 uses the workflow run number for its patch; the older 1.x series used an offset of 25. It fails if the candidate is not newer than the latest stable version of any already-published package. The GitHub `nuget` environment must exist and `NUGET_USER` must be a repository, environment or authorized organization variable containing the nuget.org profile name for the policy (not an email or API key). Configure the NuGet policy for `TripleG3/TripleG3.P2P`, workflow `nuget-publish.yml`, environment `nuget`, and scopes permitting `TripleG3.P2P`, `TripleG3.P2P.SqlServer`, and `TripleG3.P2P.Maui`, including first publication. The workflow requests `id-token: write` and exchanges it through `NuGet/login` for a short-lived key; a successful build or core push alone does not prove all packages were published. Do not remove an old API-key secret until the trusted publisher has been verified.
 
 Install the MAUI integration with `dotnet add package TripleG3.P2P.Maui` when the desired version is available. It targets .NET 11 and declares a core-package dependency. Its Android foreground service is experimental and not yet device-qualified.
 
@@ -382,7 +384,7 @@ tool execution, media capture and rendering, network publication, and the live-s
 
 `LocalReliablePeerRecipient<T, TState, TRoute>` is an opt-in platform-neutral file-backed recipient that persists a pure state transition and its receipt together. It requires a host-provided exclusive destination lease that stops admissions and drains before authority or session replacement. The host must own the file path across processes and aliases, supply compatible complete JSON contracts, and qualify same-directory atomic replacement and crash/power-loss durability for its filesystem. It does not authenticate peers or establish cross-process ownership. Failed initialization can leave a reservation; failed writes or lease release fence the owner. Do not silently recreate or reset retained evidence. A single-process loopback test exercises the SQL sender ledger, mutual TLS, file recipient, lost response, reopened state and exact receipt reconciliation under a new host epoch. A separate synthetic Debug fixture on Pixel 10 Pro XL (Android API 37, arm64) passed local state/receipt reopen, two sequential mutual-TLS loopback sessions, typed message exchange and a cancelled read. After the user granted Android 17 local-network permission, direct LAN typed exchanges and reconnect passed between the Pixel and Windows in both connection directions. Fixture certificates and authorization are synthetic; this does not qualify protected-key integration, durable cross-device receipts, host migration, cross-host authority, process-death or power-loss durability.
 
-High-performance, attribute-driven peer-to-peer messaging for .NET 10 / MAUI apps over UDP and TCP. Ship strongly-typed messages (records / classes / primitives / strings) with a tiny 8-byte header and pluggable serialization strategy.
+High-performance, attribute-driven peer-to-peer messaging for .NET 11 / MAUI apps over UDP and TCP. Ship strongly-typed messages (records / classes / primitives / strings) with a tiny 8-byte header and pluggable serialization strategy.
 
 > Status: UDP and TCP transports plus three serializers (`None`, `JsonRaw`, and `LengthPrefixed`) are implemented. Direct peer-to-peer TCP file transfer is available. RTP/H.264 video remains experimental.
 
@@ -404,7 +406,7 @@ Typical networking layers force you to hand-roll framing, routing, and serializa
 
 ## Features At A Glance
 
-- Target framework: `net10.0` (single TFM here; platform heads handled by MAUI host project)
+- Target framework: `net11.0` (single TFM here; platform heads handled by MAUI host project)
 - 8‑byte header layout (Length / MessageType / SerializationProtocol)
 - Attribute ordered property serialization with stable delimiter `@-@`
 - Automatic Envelope wrapping so handlers receive strong types directly
@@ -683,7 +685,7 @@ The release workflow runs on pushes to `main`, derives the patch version from th
 ## Target Framework
 
 ```text
-net10.0
+net11.0
 ```
 
 MAUI/platform variants are produced in a sibling project; this core library stays lean.

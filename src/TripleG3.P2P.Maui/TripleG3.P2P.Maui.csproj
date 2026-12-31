@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <WarningsAsErrors>nullable</WarningsAsErrors>
     <PackageId>TripleG3.P2P.Maui</PackageId>
-    <Version>1.2.0</Version>
+    <Version>2.0.0</Version>
     <Authors>Michael Puckett, II</Authors>
     <Description>Opt-in MAUI lifecycle integration for TripleG3.P2P.</Description>
     <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>

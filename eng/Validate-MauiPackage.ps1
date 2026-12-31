@@ -53,6 +53,10 @@ using TripleG3.P2P.Maui.Platforms.Windows;
 public static class P2PMauiPackageProbe
 {
     public static P2PSessionSupervisor Create() => new(_ => Task.FromResult(P2PSessionResult.Complete));
+    public static P2PSessionSupervisor CreateWithOptions() => new(_ => Task.FromResult(P2PSessionResult.Complete), new P2PSupervisorOptions { StopTimeout = TimeSpan.FromSeconds(5) });
+    public static P2PMultiPeerSupervisor<string> CreatePeers() => new(2, 4);
+    public static IP2PNetworkChangeHints CreateHints() => new MauiNetworkChangeHints();
+    public static Type OwnedStream => typeof(TripleG3.P2P.Transfer.OwnedDuplexStream);
 #if ANDROID
     public static Type AndroidOwner => typeof(AndroidP2PSession);
 #endif

@@ -24,10 +24,16 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
     private readonly bool continueInBackground;
     private readonly TimeSpan initialDelay;
     private readonly TimeSpan maximumDelay;
+    private readonly TimeSpan? stopTimeout;
+    private readonly Func<int, TimeSpan, TimeSpan>? retryDelay;
+    private readonly TimeProvider clock;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly object stateGate = new();
     private CancellationTokenSource? cancellation;
     private Task? worker;
+    private Task? draining;
+    private volatile bool uncertain;
+    private volatile bool stopTimedOut;
     private bool desired;
     private bool foreground = true;
     private bool systemAvailable = true;
@@ -36,17 +42,30 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
 
     public P2PSessionSupervisor(Func<CancellationToken, Task<P2PSessionResult>> runner,
         bool continueInBackground = false, TimeSpan? initialRetryDelay = null, TimeSpan? maximumRetryDelay = null)
+        : this(runner, new P2PSupervisorOptions { ContinueInBackground = continueInBackground,
+            InitialRetryDelay = initialRetryDelay ?? TimeSpan.FromSeconds(1), MaximumRetryDelay = maximumRetryDelay ?? TimeSpan.FromSeconds(30) }) { }
+
+    /// <summary>Creates an explicitly configured supervisor without starting work.</summary>
+    public P2PSessionSupervisor(Func<CancellationToken, Task<P2PSessionResult>> runner, P2PSupervisorOptions options)
     {
         this.runner = runner ?? throw new ArgumentNullException(nameof(runner));
-        this.continueInBackground = continueInBackground;
-        initialDelay = initialRetryDelay ?? TimeSpan.FromSeconds(1);
-        maximumDelay = maximumRetryDelay ?? TimeSpan.FromSeconds(30);
+        ArgumentNullException.ThrowIfNull(options);
+        continueInBackground = options.ContinueInBackground;
+        initialDelay = options.InitialRetryDelay;
+        maximumDelay = options.MaximumRetryDelay;
         if (initialDelay <= TimeSpan.Zero || maximumDelay < initialDelay || maximumDelay > TimeSpan.FromDays(1))
-            throw new ArgumentOutOfRangeException(nameof(initialRetryDelay), "Retry delays must be positive, ordered and no greater than one day.");
+            throw new ArgumentOutOfRangeException(nameof(options), "Retry delays must be positive, ordered and no greater than one day.");
+        if (options.StopTimeout is { } timeout && (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromDays(1)))
+            throw new ArgumentOutOfRangeException(nameof(options), "Stop timeout must be positive and no greater than one day.");
+        stopTimeout = options.StopTimeout;
+        retryDelay = options.RetryDelay;
+        clock = options.TimeProvider ?? throw new ArgumentException("A time provider is required.", nameof(options));
     }
 
     /// <summary>Events are delivered asynchronously and may arrive out of order; inspect Sequence.</summary>
     public event EventHandler<P2PSupervisorSnapshot>? StateChanged;
+    /// <summary>Optional privacy-safe diagnostic events; delivery may be out of order.</summary>
+    public event EventHandler<P2PDiagnosticEvent>? Diagnostic;
     public P2PSupervisorSnapshot Snapshot { get { lock (stateGate) return snapshot; } }
 
     /// <summary>Explicitly requests the operation. Registration or construction never starts it.</summary>
@@ -56,12 +75,14 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
         try
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            if (uncertain) throw new InvalidOperationException("A prior session has uncertain cleanup; replacement is prohibited.");
             desired = true;
             if (worker is { IsCompleted: false })
             {
                 if (Snapshot.State is not (P2PSupervisorState.Completed or P2PSupervisorState.Failed)) return;
                 await worker.ConfigureAwait(false);
             }
+            if (uncertain) throw new InvalidOperationException("A prior session has uncertain cleanup; replacement is prohibited.");
             if (!systemAvailable || (!foreground && !continueInBackground)) { Publish(P2PSupervisorState.Suspended); return; }
             StartWorker();
         }
@@ -97,6 +118,7 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
     private async Task ReconcileAvailabilityAsync()
     {
         if (!desired) return;
+        if (uncertain) { desired = false; return; }
         if (!systemAvailable || (!foreground && !continueInBackground))
         {
             await StopWorkerAsync().ConfigureAwait(false);
@@ -143,7 +165,11 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
         await gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (disposed) return;
+            if (disposed && draining is null)
+            {
+                if (uncertain) throw new InvalidOperationException("Session cleanup is uncertain; ownership is retained.");
+                return;
+            }
             disposed = true;
             desired = false;
             await StopWorkerAsync().ConfigureAwait(false);
@@ -163,42 +189,125 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
 
     private async Task StopWorkerAsync()
     {
-        Exception? cancellationError = null;
-        if (cancellation is not null)
+        if (draining is null)
         {
-            try { await cancellation.CancelAsync().ConfigureAwait(false); }
-            catch (Exception error) { cancellationError = error; }
+            if (uncertain && worker is null) throw new InvalidOperationException("Session cleanup is uncertain; ownership is retained.");
+            CancellationTokenSource? source = cancellation;
+            Task? ownedWorker = worker;
+            draining = DrainWorkerAsync(source, ownedWorker);
         }
-        try { if (worker is not null) await worker.ConfigureAwait(false); }
+        Task ownedDrain = draining;
+        try
+        {
+            if (stopTimeout is { } timeout)
+            {
+                try { await ownedDrain.WaitAsync(timeout, clock).ConfigureAwait(false); }
+                catch (TimeoutException error) when (!ownedDrain.IsCompleted)
+                {
+                    uncertain = true;
+                    stopTimedOut = true;
+                    desired = false;
+                    Publish(P2PSupervisorState.Failed, error);
+                    PublishDiagnostic(Guid.Empty, P2PDiagnosticStage.StopTimedOut, timeout);
+                    _ = ownedDrain.ContinueWith(task => _ = task.Exception, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    throw;
+                }
+            }
+            else await ownedDrain.ConfigureAwait(false);
+            if (Snapshot.State == P2PSupervisorState.Failed) desired = false;
+            if (uncertain) throw new InvalidOperationException("Session cleanup is uncertain; ownership is retained.");
+        }
+        catch (TimeoutException) when (uncertain) { throw; }
+        catch (InvalidOperationException) when (uncertain) { throw; }
+        catch (Exception error)
+        {
+            uncertain = true;
+            desired = false;
+            Publish(P2PSupervisorState.Failed, error);
+            throw;
+        }
         finally
         {
-            cancellation?.Dispose();
-            cancellation = null;
-            worker = null;
+            if (ownedDrain.IsCompleted)
+            {
+                cancellation = null;
+                worker = null;
+                draining = null;
+            }
         }
-        if (cancellationError is not null) throw new InvalidOperationException("A session cancellation callback failed.", cancellationError);
+    }
+
+    private static async Task DrainWorkerAsync(CancellationTokenSource? source, Task? ownedWorker)
+    {
+        Exception? cancellationError = null;
+        try
+        {
+            if (source is not null)
+            {
+                try { await source.CancelAsync().ConfigureAwait(false); }
+                catch (Exception error) { cancellationError = error; }
+            }
+            if (ownedWorker is not null) await ownedWorker.ConfigureAwait(false);
+            if (cancellationError is not null) throw new InvalidOperationException("A session cancellation callback failed.", cancellationError);
+        }
+        finally { source?.Dispose(); }
     }
 
     private async Task RunAsync(CancellationToken token)
     {
         var delay = initialDelay;
+        int attempts = 0;
+        Guid attemptId = Guid.Empty;
+        long started = clock.GetTimestamp();
         try
         {
             while (true)
             {
                 token.ThrowIfCancellationRequested();
+                attemptId = Guid.NewGuid();
+                started = clock.GetTimestamp();
                 Publish(P2PSupervisorState.Connecting);
+                PublishDiagnostic(attemptId, P2PDiagnosticStage.AttemptStarted, TimeSpan.Zero);
                 var result = await runner(token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                if (result == P2PSessionResult.Complete) { Publish(P2PSupervisorState.Completed); return; }
+                if (result == P2PSessionResult.Complete)
+                {
+                    PublishDiagnostic(attemptId, P2PDiagnosticStage.AttemptCompleted, clock.GetElapsedTime(started));
+                    Publish(P2PSupervisorState.Completed);
+                    return;
+                }
                 if (result != P2PSessionResult.Retry) throw new InvalidOperationException("Invalid session result.");
+                attempts = attempts == int.MaxValue ? int.MaxValue : attempts + 1;
+                TimeSpan selected = retryDelay?.Invoke(attempts, delay) ?? delay;
+                token.ThrowIfCancellationRequested();
+                if (selected <= TimeSpan.Zero || selected > TimeSpan.FromDays(1))
+                    throw new InvalidOperationException("The host retry delay is outside its allowed bound.");
+                PublishDiagnostic(attemptId, P2PDiagnosticStage.RetryScheduled, clock.GetElapsedTime(started));
                 Publish(P2PSupervisorState.WaitingToRetry);
-                await Task.Delay(delay, token).ConfigureAwait(false);
+                await Task.Delay(selected, clock, token).ConfigureAwait(false);
                 delay = TimeSpan.FromTicks(Math.Min(maximumDelay.Ticks, delay.Ticks * 2));
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception error) { Publish(P2PSupervisorState.Failed, error); }
+        catch (Exception error)
+        {
+            PublishDiagnostic(attemptId, P2PDiagnosticStage.AttemptFailed, clock.GetElapsedTime(started));
+            if (error is P2PCleanupException) uncertain = true;
+            if (!stopTimedOut) Publish(P2PSupervisorState.Failed, error);
+        }
+    }
+
+    private void PublishDiagnostic(Guid attemptId, P2PDiagnosticStage stage, TimeSpan duration)
+    {
+        var handlers = Diagnostic;
+        if (handlers is null) return;
+        var value = new P2PDiagnosticEvent(attemptId, stage, duration);
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            foreach (EventHandler<P2PDiagnosticEvent> handler in handlers.GetInvocationList())
+                try { handler(this, value); } catch { }
+        });
     }
 
     private void Publish(P2PSupervisorState state, Exception? error = null)
@@ -207,6 +316,7 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
         EventHandler<P2PSupervisorSnapshot>? handlers;
         lock (stateGate)
         {
+            if (stopTimedOut && (state != P2PSupervisorState.Failed || error is not TimeoutException)) return;
             next = snapshot = new(snapshot.Sequence + 1, state, error);
             handlers = StateChanged;
         }

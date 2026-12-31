@@ -1,6 +1,6 @@
 # TripleG3.P2P.Video
 
-Experimental, DI-friendly H.264 over RTP for .NET 10. The canonical public API is in `TripleG3.P2P.Video`; low-level packet types remain under `TripleG3.P2P.Video.Rtp`. This subsystem is included in the core package but should be treated as experimental and is not a general-purpose WebRTC implementation.
+Experimental, DI-friendly H.264 over RTP for .NET 11. The canonical public API is in `TripleG3.P2P.Video`; low-level packet types remain under `TripleG3.P2P.Video.Rtp`. This subsystem is included in the core package but should be treated as experimental and is not a general-purpose WebRTC implementation.
 
 ## Public entry points
 
@@ -145,7 +145,7 @@ Low-level `RtpPacket`, `H264RtpPacketizer`, `H264RtpDepacketizer`, and RTCP help
 
 ## Test Coverage
 
-The core library targets `net10.0`; the optional MAUI integration targets .NET 11. Unit tests cover deterministic in-process behavior:
+The core library targets `net11.0`; the optional MAUI integration targets .NET 11. Unit tests cover deterministic in-process behavior:
 
 - exact single-NAL and FU-A byte reconstruction;
 - authenticated cipher overhead and tamper rejection;

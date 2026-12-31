@@ -96,25 +96,25 @@ try {
         $dependencyGroups = @($metadata.SelectNodes("*[local-name()='dependencies']/*[local-name()='group']"))
         $unexpectedFrameworkGroups = @($dependencyGroups | Where-Object {
             $targetFramework = $_.GetAttribute('targetFramework')
-            -not [string]::IsNullOrWhiteSpace($targetFramework) -and $targetFramework -ne 'net10.0'
+            -not [string]::IsNullOrWhiteSpace($targetFramework) -and $targetFramework -ne 'net11.0'
         })
         if ($unexpectedFrameworkGroups.Count -ne 0) {
             $frameworks = $unexpectedFrameworkGroups | ForEach-Object { $_.GetAttribute('targetFramework') }
             throw "Package contains unexpected dependency framework groups: $($frameworks -join ', ')."
         }
 
-        $legacyFrameworkEntries = @($archive.Entries | Where-Object FullName -Like 'lib/net9.0/*')
+        $legacyFrameworkEntries = @($archive.Entries | Where-Object { $_.FullName -like 'lib/net9.0/*' -or $_.FullName -like 'lib/net10.0/*' })
         if ($legacyFrameworkEntries.Count -ne 0) {
-            throw 'Package must not contain legacy net9.0 assets.'
+            throw 'Package must not contain legacy net9.0 or net10.0 assets.'
         }
 
-        foreach ($requiredEntry in @('README.md', 'LICENSE', 'lib/net10.0/TripleG3.P2P.dll')) {
+        foreach ($requiredEntry in @('README.md', 'LICENSE', 'lib/net11.0/TripleG3.P2P.dll')) {
             if ($null -eq $archive.GetEntry($requiredEntry)) {
                 throw "Package is missing $requiredEntry."
             }
         }
 
-        $assemblyEntry = $archive.GetEntry('lib/net10.0/TripleG3.P2P.dll')
+        $assemblyEntry = $archive.GetEntry('lib/net11.0/TripleG3.P2P.dll')
         $assemblyInput = $assemblyEntry.Open()
         try {
             $assemblyOutput = [System.IO.File]::Create($assemblyPath)
@@ -185,7 +185,7 @@ try {
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>

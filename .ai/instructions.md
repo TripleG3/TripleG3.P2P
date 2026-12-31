@@ -1,6 +1,6 @@
 # TripleG3.P2P Repository Instructions
 
-- 2026-07-15: Target .NET 10 (`net10.0`) across the library and all test projects.
+- 2026-12-31: Target .NET 11 (`net11.0`) across the library and test projects, using platform-specific .NET 11 TFMs where needed.
 - 2026-07-15: Keep nullable reference types enabled and treat nullable warnings as errors in every project.
 - 2026-07-15: The repository and NuGet package use the `GPL-3.0-only` license expression.
 - 2026-07-15: Restore through the repository `NuGet.Config`; keep package versions centralized in `Directory.Packages.props`.
