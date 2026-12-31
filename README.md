@@ -5,7 +5,7 @@
 | Component | Purpose | Target / status |
 |---|---|---|
 | `TripleG3.P2P` | UDP/TCP messaging, file and peer transfers, RTP media, and hubs | .NET 10; v2 peer sessions and video are experimental |
-| `TripleG3.P2P.Maui` | Opt-in lifecycle supervision and Android foreground-service integration | .NET 11; native background behavior is not device-qualified |
+| `TripleG3.P2P.Maui` | Opt-in lifecycle supervision, Android foreground service, and Windows process-owned operation | .NET 11; native background behavior is not device-qualified |
 | `TripleG3.P2P.SqlServer` | Optional server-side authority, delivery ledger, and recipient storage | .NET 10; trusted server use only |
 | [MCP server](src/TripleG3.P2P.McpServer/README.md) | Local stdio guidance and code generation | Separate executable; not part of the core package |
 
@@ -16,7 +16,7 @@
 
 ## MAUI lifecycle integration
 
-The optional [`TripleG3.P2P.Maui` project](src/TripleG3.P2P.Maui/README.md) provides an opt-in session supervisor, multi-window lifecycle tracking, and an experimental Android foreground-service wrapper. The host owns peer authentication and session logic. Android background operation and native behavior on other platforms are not yet device-qualified; see the integration guide for setup and limitations.
+The optional [`TripleG3.P2P.Maui` project](src/TripleG3.P2P.Maui/README.md) provides an opt-in session supervisor, multi-window lifecycle tracking, an experimental Android foreground-service wrapper, and a process-owned Windows session with power-transition handling. The host owns peer authentication and session logic. Native Android and Windows background behavior is not yet device-qualified; see the integration guide for setup and limitations.
 
 ## NuGet publishing
 

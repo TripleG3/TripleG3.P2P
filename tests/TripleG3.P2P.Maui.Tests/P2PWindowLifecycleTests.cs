@@ -1,3 +1,4 @@
+#if !WINDOWS
 using Microsoft.Maui;
 using Microsoft.Maui.Controls;
 using TripleG3.P2P.Maui;
@@ -49,3 +50,4 @@ public class P2PWindowLifecycleTests
         Assert.Null(lifecycle.LastError);
     }
 }
+#endif

@@ -22,9 +22,11 @@ try {
     if ('README.md' -notin $names -or 'lib/net11.0/TripleG3.P2P.Maui.dll' -notin $names) { throw 'Missing neutral MAUI assembly or README.' }
     $android = @($names | Where-Object { $_ -match '^lib/net11\.0-android[^/]+/TripleG3\.P2P\.Maui\.dll$' })
     if ($android.Count -ne 1) { throw 'Expected one Android MAUI assembly.' }
+    $windows = @($names | Where-Object { $_ -match '^lib/net11\.0-windows[^/]+/TripleG3\.P2P\.Maui\.dll$' })
+    if ($windows.Count -ne 1) { throw 'Expected one Windows MAUI assembly.' }
     $groups = @($metadata.SelectNodes("*[local-name()='dependencies']/*[local-name()='group']"))
-    if ($groups.Count -ne 2) { throw 'Expected only neutral and Android dependency groups.' }
-    foreach ($framework in @('net11.0', ($android[0] -split '/')[1])) {
+    if ($groups.Count -ne 3) { throw 'Expected neutral, Android and Windows dependency groups.' }
+    foreach ($framework in @('net11.0', ($android[0] -split '/')[1], ($windows[0] -split '/')[1])) {
         $group = @($groups | Where-Object { $_.GetAttribute('targetFramework') -eq $framework })
         if ($group.Count -ne 1) { throw "Missing dependency group for $framework." }
         $core = @($group[0].SelectNodes("*[local-name()='dependency']") | Where-Object { $_.id -eq 'TripleG3.P2P' })
@@ -39,17 +41,23 @@ New-Item -ItemType Directory -Path $temp | Out-Null
 try {
     $source = [Security.SecurityElement]::Escape($directory)
     [IO.File]::WriteAllText((Join-Path $temp 'NuGet.Config'), "<configuration><packageSources><clear/><add key=`"local`" value=`"$source`"/><add key=`"nuget.org`" value=`"https://api.nuget.org/v3/index.json`"/></packageSources><packageSourceMapping><clear/><packageSource key=`"local`"><package pattern=`"TripleG3.P2P`"/><package pattern=`"TripleG3.P2P.Maui`"/></packageSource><packageSource key=`"nuget.org`"><package pattern=`"Microsoft.*`"/><package pattern=`"System.*`"/><package pattern=`"Xamarin.*`"/><package pattern=`"GoogleGson`"/></packageSource></packageSourceMapping></configuration>")
-    [IO.File]::WriteAllText((Join-Path $temp 'Consumer.csproj'), "<Project Sdk=`"Microsoft.NET.Sdk`"><PropertyGroup><TargetFrameworks>net11.0;net11.0-android</TargetFrameworks><UseMaui>true</UseMaui><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup><ItemGroup><PackageReference Include=`"TripleG3.P2P.Maui`" Version=`"$ExpectedVersion`"/><PackageReference Include=`"Microsoft.Maui.Controls`" Version=`"11.0.0`"/></ItemGroup></Project>")
+    [IO.File]::WriteAllText((Join-Path $temp 'Consumer.csproj'), "<Project Sdk=`"Microsoft.NET.Sdk`"><PropertyGroup><TargetFrameworks>net11.0;net11.0-android;net11.0-windows10.0.19041.0</TargetFrameworks><UseMaui>true</UseMaui><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup><ItemGroup><PackageReference Include=`"TripleG3.P2P.Maui`" Version=`"$ExpectedVersion`"/><PackageReference Include=`"Microsoft.Maui.Controls`" Version=`"11.0.0`"/></ItemGroup></Project>")
     [IO.File]::WriteAllText((Join-Path $temp 'Consumer.cs'), @'
 using TripleG3.P2P.Maui;
 #if ANDROID
 using TripleG3.P2P.Maui.Platforms.Android;
+#endif
+#if WINDOWS
+using TripleG3.P2P.Maui.Platforms.Windows;
 #endif
 public static class P2PMauiPackageProbe
 {
     public static P2PSessionSupervisor Create() => new(_ => Task.FromResult(P2PSessionResult.Complete));
 #if ANDROID
     public static Type AndroidOwner => typeof(AndroidP2PSession);
+#endif
+#if WINDOWS
+    public static Type WindowsOwner => typeof(WindowsP2PSession);
 #endif
 }
 '@)
@@ -64,5 +72,5 @@ public static class P2PMauiPackageProbe
         Remove-Item -LiteralPath $env:NUGET_PACKAGES -Recurse -Force -ErrorAction SilentlyContinue
         $env:NUGET_PACKAGES = $originalPackages
     }
-    Write-Host "Validated MAUI package $ExpectedVersion and neutral/Android consumers."
+    Write-Host "Validated MAUI package $ExpectedVersion and neutral/Android/Windows consumers."
 } finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }

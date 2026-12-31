@@ -43,9 +43,9 @@ jobs:
             10.0.x
             11.0.x
 
-      - name: Install MAUI Android workload
+      - name: Install MAUI Android and Windows workloads
         shell: pwsh
-        run: dotnet workload install maui-android
+        run: dotnet workload install maui-android maui-windows
 
       - name: Restore
         shell: pwsh

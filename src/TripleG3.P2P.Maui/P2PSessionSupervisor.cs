@@ -30,6 +30,7 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
     private Task? worker;
     private bool desired;
     private bool foreground = true;
+    private bool systemAvailable = true;
     private bool disposed;
     private P2PSupervisorSnapshot snapshot = new(0, P2PSupervisorState.Stopped);
 
@@ -61,7 +62,7 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
                 if (Snapshot.State is not (P2PSupervisorState.Completed or P2PSupervisorState.Failed)) return;
                 await worker.ConfigureAwait(false);
             }
-            if (!foreground && !continueInBackground) { Publish(P2PSupervisorState.Suspended); return; }
+            if (!systemAvailable || (!foreground && !continueInBackground)) { Publish(P2PSupervisorState.Suspended); return; }
             StartWorker();
         }
         finally { gate.Release(); }
@@ -75,20 +76,38 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             foreground = visible;
-            if (!desired || continueInBackground) return;
-            if (!visible)
-            {
-                await StopWorkerAsync().ConfigureAwait(false);
-                if (Snapshot.State is P2PSupervisorState.Completed or P2PSupervisorState.Failed) { desired = false; return; }
-                Publish(P2PSupervisorState.Suspended);
-            }
-            else if (worker is null || worker.IsCompleted)
-            {
-                if (Snapshot.State is P2PSupervisorState.Completed or P2PSupervisorState.Failed) { desired = false; return; }
-                StartWorker();
-            }
+            await ReconcileAvailabilityAsync().ConfigureAwait(false);
         }
         finally { gate.Release(); }
+    }
+
+    /// <summary>Suspends or resumes requested work across an operating-system power transition.</summary>
+    internal async Task SetSystemAvailableAsync(bool available, CancellationToken cancellationToken = default)
+    {
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            systemAvailable = available;
+            await ReconcileAvailabilityAsync().ConfigureAwait(false);
+        }
+        finally { gate.Release(); }
+    }
+
+    private async Task ReconcileAvailabilityAsync()
+    {
+        if (!desired) return;
+        if (!systemAvailable || (!foreground && !continueInBackground))
+        {
+            await StopWorkerAsync().ConfigureAwait(false);
+            if (Snapshot.State is P2PSupervisorState.Completed or P2PSupervisorState.Failed) { desired = false; return; }
+            Publish(P2PSupervisorState.Suspended);
+        }
+        else if (worker is null || worker.IsCompleted)
+        {
+            if (Snapshot.State is P2PSupervisorState.Completed or P2PSupervisorState.Failed) { desired = false; return; }
+            StartWorker();
+        }
     }
 
     public async Task StopAsync(CancellationToken cancellationToken = default)

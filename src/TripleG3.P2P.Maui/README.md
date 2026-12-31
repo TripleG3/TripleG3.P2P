@@ -1,6 +1,6 @@
 # MAUI lifecycle integration (experimental)
 
-`TripleG3.P2P.Maui` is an optional .NET 11 companion to the platform-neutral `TripleG3.P2P` library. It currently targets `net11.0` and `net11.0-android`; the neutral target can be used by other MAUI platforms but does not implement their native background services. Registration or construction does not open a socket, start a service, or post a notification. The core library has no MAUI dependency.
+`TripleG3.P2P.Maui` is an optional .NET 11 companion to the platform-neutral `TripleG3.P2P` library. It targets `net11.0`, `net11.0-android`, and `net11.0-windows10.0.19041.0`; the neutral target can be used by other MAUI platforms but does not implement their native background services. Registration or construction does not open a socket, start a service, or post a notification. The core library has no MAUI dependency.
 
 ## Installation
 
@@ -56,6 +56,23 @@ The host Android manifest must declare `android.permission.INTERNET`, `android.p
 
 Only one Android foreground lease is supported in a process. Startup, notification, service type, permission and lifecycle failures can throw; handle and show those failures. A failure to promote a service after Android accepts a foreground start can also cause Android to terminate the process when its promotion deadline expires. `ServiceError` reports later service-teardown failures. If Android never delivers an issued start, the adapter fails closed against overlapping starts until process restart. Do not request battery-optimization exemptions or wake locks merely to keep the connection alive. Android Doze can suspend network access even with a foreground service; network changes, OS process death and user stop can also interrupt the session. Retry cannot guarantee background recovery or uninterrupted sockets.
 
+## Windows background operation
+
+`WindowsP2PSession` owns one explicitly requested operation while the application process is running. It continues when windows lose focus or become hidden, without registering a Windows background task or installing a service. Store the owner at application scope, not on a page or window; it cannot keep the process alive after the application exits. The host owns any user-visible indication, exit policy, identity, consent, and authenticated session runner.
+
+```csharp
+#if WINDOWS
+using TripleG3.P2P.Maui.Platforms.Windows;
+
+// Start only after the user requests an ongoing session.
+WindowsP2PSession operation = await WindowsP2PSession.StartAsync(RunAuthenticatedSessionAsync);
+// Retain operation while needed; on user stop or orderly shutdown:
+await operation.DisposeAsync();
+#endif
+```
+
+Windows power notifications request cancellation and drain the runner on suspend; on resume, an operation still desired is started as a fresh attempt. Power notifications are best effort: the OS can sleep or terminate the process before asynchronous cleanup completes. Runners and authorization callbacks must honor cancellation promptly. Notifications cannot preserve sockets across sleep, network changes, process exit, or crashes; use application-level recovery and fresh authentication. The adapter does not acquire wake locks, request unrestricted background access, install a service, or restart after process death. `LastError` and `Error` report power-transition failures; `Snapshot` and `StateChanged` report session state. Dispose the owner to unsubscribe the static Windows event and stop work. Running while hidden is not a guarantee of Windows background execution in every packaged or power-managed environment.
+
 ## Verification status
 
-Tests exercise simulated window transitions, retry, cancellation and stop, plus two mutually authenticated loopback P2P sessions with fresh identities. Android code is compiled but has not been validated on a device for merged manifest/service creation, permission denial, notification visibility, backgrounding, Doze, Task Manager stop, process death or recovery. Do not treat this as a production guarantee until those cases are exercised on authorized devices and relevant Android versions. iOS, Mac Catalyst, Windows, and other native background execution mechanisms are not implemented or validated.
+Tests exercise simulated window transitions, retry, cancellation and stop, plus two mutually authenticated loopback P2P sessions with fresh identities. Android code is compiled but has not been validated on a device for merged manifest/service creation, permission denial, notification visibility, backgrounding, Doze, Task Manager stop, process death or recovery. Do not treat this as a production guarantee until those cases are exercised on authorized devices and relevant Android versions. Windows power handling is compiled and tested with simulated supervisor transitions, but native sleep/resume, packaged/unpackaged lifecycle, and network recovery have not been verified. iOS, Mac Catalyst, and other native background execution mechanisms are not implemented or validated.

@@ -18,7 +18,7 @@ public static class McpServerTools
         fileTransfer = new[] { "direct TCP peer-to-peer", "receiver consent", "SHA-256", "cancellation", "progress", "bounded streaming" },
         peerTransfer = new[] { "reusable session", "multiplexed transfers", "raw text", "file", "query", "cancellation acknowledgement", "heartbeat" },
         authenticatedSessions = "mutual TLS with host authorization and certificate binding; experimental v2 control and transfers",
-        maui = "optional TripleG3.P2P.Maui lifecycle supervisor and experimental Android foreground service; native behavior not device-qualified",
+        maui = "optional TripleG3.P2P.Maui lifecycle supervisor, experimental Android foreground service and Windows process-owned session; native behavior not device-qualified",
         audio = "Opus frames over RTP",
         video = "experimental H.264 over RTP",
         notifications = "in-process device routing and platform projection",

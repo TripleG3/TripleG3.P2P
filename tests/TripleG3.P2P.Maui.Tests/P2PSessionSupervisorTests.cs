@@ -58,6 +58,50 @@ public class P2PSessionSupervisorTests
     }
 
     [Fact]
+    public async Task PowerSuspendStopsAndResumeRestartsBackgroundSession()
+    {
+        int attempts = 0;
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var supervisor = new P2PSessionSupervisor(async token =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1) first.TrySetResult(); else second.TrySetResult();
+            await Task.Delay(System.Threading.Timeout.InfiniteTimeSpan, token);
+            return P2PSessionResult.Complete;
+        }, continueInBackground: true);
+        await supervisor.StartAsync();
+        await first.Task.WaitAsync(Timeout);
+        await supervisor.SetForegroundAsync(false);
+        await supervisor.SetSystemAvailableAsync(false);
+        Assert.Equal(P2PSupervisorState.Suspended, supervisor.Snapshot.State);
+        await supervisor.SetSystemAvailableAsync(true);
+        await second.Task.WaitAsync(Timeout);
+        await supervisor.StopAsync();
+        await supervisor.SetSystemAvailableAsync(false);
+        await supervisor.SetSystemAvailableAsync(true);
+        Assert.Equal(2, attempts);
+        Assert.Equal(P2PSupervisorState.Stopped, supervisor.Snapshot.State);
+    }
+
+    [Fact]
+    public async Task PowerResumeDoesNotOverrideForegroundOnlyPolicy()
+    {
+        int attempts = 0;
+        await using var supervisor = new P2PSessionSupervisor(async token =>
+        {
+            Interlocked.Increment(ref attempts);
+            await Task.Delay(System.Threading.Timeout.InfiniteTimeSpan, token);
+            return P2PSessionResult.Complete;
+        });
+        await supervisor.SetForegroundAsync(false);
+        await supervisor.SetSystemAvailableAsync(false);
+        await supervisor.StartAsync();
+        await supervisor.SetSystemAvailableAsync(true);
+        Assert.Equal(0, attempts);
+        Assert.Equal(P2PSupervisorState.Suspended, supervisor.Snapshot.State);
+    }
+
+    [Fact]
     public async Task BackgroundContinuationDoesNotCancelSession()
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
