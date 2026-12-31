@@ -137,7 +137,11 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (disposed) return;
+            if (disposed)
+            {
+                if (uncertain) throw new InvalidOperationException("Session cleanup is uncertain; ownership is retained.");
+                return;
+            }
             desired = false;
             await StopWorkerAsync().ConfigureAwait(false);
             if (Snapshot.State != P2PSupervisorState.Failed)

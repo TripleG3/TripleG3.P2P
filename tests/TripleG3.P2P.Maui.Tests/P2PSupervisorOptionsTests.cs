@@ -54,6 +54,7 @@ public sealed class P2PSupervisorOptionsTests
         Assert.Same(error, supervisor.Snapshot.Error);
         await Assert.ThrowsAsync<InvalidOperationException>(() => supervisor.StartAsync());
         await Assert.ThrowsAsync<InvalidOperationException>(async () => await supervisor.DisposeAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => supervisor.StopAsync());
         await Assert.ThrowsAsync<InvalidOperationException>(async () => await supervisor.DisposeAsync());
     }
 
