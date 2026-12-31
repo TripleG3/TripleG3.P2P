@@ -678,7 +678,7 @@ The repository's `.mcp.json` does not configure this server. To use it in VS Cod
 
 ### Versioning & CI
 
-The release workflow runs on pushes to `main`, derives the patch version from the workflow run number plus 25, validates the packages, and uses NuGet Trusted Publishing. See [NuGet publishing](#nuget-publishing) for policy and account requirements. To build a local core package, run `dotnet pack src/TripleG3.P2P/TripleG3.P2P.csproj -c Release`.
+The release workflow runs on pushes to `main`, derives version 2's patch from the workflow run number, validates the packages, and uses NuGet Trusted Publishing. See [NuGet publishing](#nuget-publishing) for policy and account requirements. To build a local core package, run `dotnet pack src/TripleG3.P2P/TripleG3.P2P.csproj -c Release`.
 
 ---
 
