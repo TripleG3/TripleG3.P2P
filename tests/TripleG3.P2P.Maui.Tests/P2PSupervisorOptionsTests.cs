@@ -86,6 +86,18 @@ public sealed class P2PSupervisorOptionsTests
     }
 
     [Fact]
+    public async Task UnclassifiedRunnerFailureRetainsOwnershipInStrictOptionsMode()
+    {
+        var supervisor = new P2PSessionSupervisor(_ => throw new IOException("unknown cleanup"), new P2PSupervisorOptions());
+        await supervisor.StartAsync();
+        var deadline = DateTime.UtcNow.Add(Deadline);
+        while (supervisor.Snapshot.State != P2PSupervisorState.Failed && DateTime.UtcNow < deadline) await Task.Delay(10);
+        Assert.Equal(P2PSupervisorState.Failed, supervisor.Snapshot.State);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => supervisor.StartAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await supervisor.DisposeAsync());
+    }
+
+    [Fact]
     public async Task RetryCallbackCannotOverwriteTimedOutStop()
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -27,6 +27,7 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
     private readonly TimeSpan? stopTimeout;
     private readonly Func<int, TimeSpan, TimeSpan>? retryDelay;
     private readonly TimeProvider clock;
+    private readonly bool strictCleanup;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly object stateGate = new();
     private CancellationTokenSource? cancellation;
@@ -43,11 +44,15 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
     public P2PSessionSupervisor(Func<CancellationToken, Task<P2PSessionResult>> runner,
         bool continueInBackground = false, TimeSpan? initialRetryDelay = null, TimeSpan? maximumRetryDelay = null)
         : this(runner, new P2PSupervisorOptions { ContinueInBackground = continueInBackground,
-            InitialRetryDelay = initialRetryDelay ?? TimeSpan.FromSeconds(1), MaximumRetryDelay = maximumRetryDelay ?? TimeSpan.FromSeconds(30) }) { }
+            InitialRetryDelay = initialRetryDelay ?? TimeSpan.FromSeconds(1), MaximumRetryDelay = maximumRetryDelay ?? TimeSpan.FromSeconds(30) }, false) { }
 
     /// <summary>Creates an explicitly configured supervisor without starting work.</summary>
     public P2PSessionSupervisor(Func<CancellationToken, Task<P2PSessionResult>> runner, P2PSupervisorOptions options)
+        : this(runner, options, true) { }
+
+    private P2PSessionSupervisor(Func<CancellationToken, Task<P2PSessionResult>> runner, P2PSupervisorOptions options, bool strictCleanup)
     {
+        this.strictCleanup = strictCleanup;
         this.runner = runner ?? throw new ArgumentNullException(nameof(runner));
         ArgumentNullException.ThrowIfNull(options);
         continueInBackground = options.ContinueInBackground;
@@ -297,7 +302,7 @@ public sealed class P2PSessionSupervisor : IAsyncDisposable
         catch (Exception error)
         {
             PublishDiagnostic(attemptId, P2PDiagnosticStage.AttemptFailed, clock.GetElapsedTime(started));
-            if (error is P2PCleanupException) uncertain = true;
+            if (strictCleanup || error is P2PCleanupException) uncertain = true;
             if (!stopTimedOut) Publish(P2PSupervisorState.Failed, error);
         }
     }
