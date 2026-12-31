@@ -19,13 +19,11 @@ jobs:
       contents: read
       id-token: write
     env:
-      SOLUTION_PATH: TripleG3.P2P.slnx
       PROJECT_PATH: src/TripleG3.P2P/TripleG3.P2P.csproj
       MAUI_PROJECT: src/TripleG3.P2P.Maui/TripleG3.P2P.Maui.csproj
       MAUI_TEST_PROJECT: tests/TripleG3.P2P.Maui.Tests/TripleG3.P2P.Maui.Tests.csproj
       UNIT_TEST_PROJECT: tests/TripleG3.P2P.UnitTests/TripleG3.P2P.UnitTests.csproj
-      INTEGRATION_TEST_PROJECT: tests/TripleG3.P2P.IntegrationTests/TripleG3.P2P.IntegrationTests.csproj
-      SQL_TEST_PROJECT: tests/TripleG3.P2P.SqlServer.Tests/TripleG3.P2P.SqlServer.Tests.csproj
+      SQL_PROJECT: src/TripleG3.P2P.SqlServer/TripleG3.P2P.SqlServer.csproj
       ARTIFACTS_PATH: artifacts
       TEST_RESULTS_PATH: TestResults
       NUGET_SOURCE: https://api.nuget.org/v3/index.json
@@ -49,14 +47,10 @@ jobs:
       - name: Restore
         shell: pwsh
         run: |
-          dotnet restore $env:SOLUTION_PATH
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet restore $env:SQL_TEST_PROJECT
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet restore tests/TripleG3.P2P.Android.Fixture/TripleG3.P2P.Android.Fixture.csproj
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet restore tests/TripleG3.P2P.Android.PeerFixture/TripleG3.P2P.Android.PeerFixture.csproj
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($project in @($env:PROJECT_PATH, $env:SQL_PROJECT, $env:MAUI_PROJECT, $env:UNIT_TEST_PROJECT, $env:MAUI_TEST_PROJECT)) {
+            dotnet restore $project
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Compute Version (no file modification)
         id: version
@@ -91,21 +85,13 @@ jobs:
         shell: pwsh
         run: dotnet build $env:PROJECT_PATH -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:GeneratePackageOnBuild=false -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }}
 
-      - name: Build solution (Release)
-        shell: pwsh
-        run: dotnet build $env:SOLUTION_PATH -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:GeneratePackageOnBuild=false -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }}
-
-      - name: Build SQL authority tests (Release)
-        shell: pwsh
-        run: dotnet build $env:SQL_TEST_PROJECT -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:GeneratePackageOnBuild=false -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }}
-
-      - name: Build synthetic peer fixtures (Release)
+      - name: Build packages and unit tests (Release)
         shell: pwsh
         run: |
-          dotnet build tests/TripleG3.P2P.Android.Fixture/TripleG3.P2P.Android.Fixture.csproj -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:IncludeSourceRevisionInInformationalVersion=false -p:GeneratePackageOnBuild=false -p:Version=${{ steps.version.outputs.version }}
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet build tests/TripleG3.P2P.Android.PeerFixture/TripleG3.P2P.Android.PeerFixture.csproj -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:IncludeSourceRevisionInInformationalVersion=false -p:GeneratePackageOnBuild=false -p:Version=${{ steps.version.outputs.version }}
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($project in @($env:SQL_PROJECT, $env:MAUI_PROJECT, $env:UNIT_TEST_PROJECT, $env:MAUI_TEST_PROJECT)) {
+            dotnet build $project -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:GeneratePackageOnBuild=false -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }}
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Unit test (Release)
         shell: pwsh
@@ -114,20 +100,6 @@ jobs:
       - name: MAUI lifecycle test (Release)
         shell: pwsh
         run: dotnet test $env:MAUI_TEST_PROJECT -c Release --no-build --no-restore --logger "trx;LogFilePrefix=maui-release" --results-directory $env:TEST_RESULTS_PATH
-
-      - name: Integration test (Release)
-        shell: pwsh
-        run: dotnet test $env:INTEGRATION_TEST_PROJECT -c Release --no-build --no-restore --logger "trx;LogFilePrefix=integration-release" --results-directory $env:TEST_RESULTS_PATH --blame-hang --blame-crash -- xunit.parallelizeTestCollections=false
-
-      - name: Start LocalDB
-        shell: pwsh
-        run: |
-          SqlLocalDB start MSSQLLocalDB
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: SQL authority test (Release)
-        shell: pwsh
-        run: dotnet test $env:SQL_TEST_PROJECT -c Release --no-build --no-restore --logger "trx;LogFilePrefix=sql-release" --results-directory $env:TEST_RESULTS_PATH
 
       - name: Prepare package artifacts
         shell: pwsh

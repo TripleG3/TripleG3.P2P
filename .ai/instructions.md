@@ -4,8 +4,8 @@
 - 2026-07-15: Keep nullable reference types enabled and treat nullable warnings as errors in every project.
 - 2026-07-15: The repository and NuGet package use the `GPL-3.0-only` license expression.
 - 2026-07-15: Restore through the repository `NuGet.Config`; keep package versions centralized in `Directory.Packages.props`.
-- 2026-07-15: Pull-request CI restores, builds, and tests only `tests/TripleG3.P2P.UnitTests/TripleG3.P2P.UnitTests.csproj` for fast feedback.
-- 2026-08-26: The main-branch release workflow runs both test projects in Release before packing or publishing.
+- 2026-12-31: Pull-request CI runs unit, loopback integration, and SQL authority tests before merge.
+- 2026-12-31: The main-branch release workflow builds and runs unit/lifecycle tests, validates packages, and publishes; integration and SQL authority tests belong to pull-request CI.
 - 2026-07-15: Use `TripleG3.P2P.slnx` for complete local validation of both test tiers.
 - 2026-07-15: Preserve existing wire protocols for compatibility; introduce versioned protocol values for incompatible wire-format improvements.
 - 2026-07-15: Add focused regression tests for transport, serializer, and RTP behavior changes.
