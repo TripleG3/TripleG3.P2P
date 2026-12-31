@@ -1,0 +1,68 @@
+flowchart TD
+    A(["MAUI app starts"]) --> B["Create app-scoped P2P owner and window tracker<br/>Attach each MAUI Window when created"]
+    B --> C["Created / Activated<br/>No automatic network connection"]
+    C --> U{"User explicitly starts<br/>an operation?"}
+    U -->|"Not yet"| C
+    U -->|"Yes: foreground-only"| F["Start P2PSessionSupervisor<br/>Default: suspend when no window is visible"]
+    U -->|"Yes: Android user-visible background operation"| AND["Visible focused Activity; host obtains required permissions<br/>Start AndroidP2PSession"]
+    AND --> SERVICE["Start connectedDevice foreground service<br/>Ongoing notification; then start supervisor"]
+    SERVICE --> RUN
+    F --> RUN["Host runner: discover and select peer;<br/>establish transport; apply trust and authorization;<br/>run session; clean up before returning"]
+
+    subgraph DATA["Application selects one or more P2P data paths"]
+        UDP["UDP serial bus<br/>Datagrams; delivery and ordering not guaranteed"]
+        TCP["TCP serial bus<br/>Ordered stream per connection"]
+        CONTROL["Authenticated peer control / typed messages<br/>Experimental session over mutual TLS<br/>or explicitly host-attested channel"]
+        FILE["TCP file transfer<br/>Receiver consent and SHA-256 verification"]
+        MEDIA["RTP audio: Opus / UDP<br/>RTP video: H.264 / UDP or host datagrams<br/>RTCP reports and feedback"]
+        HUB["Optional in-memory hubs<br/>Routing and state only; host publishes"]
+    end
+    RUN --> UDP
+    RUN --> TCP
+    RUN --> CONTROL
+    RUN --> FILE
+    RUN --> MEDIA
+    HUB -. "Host maps routes to chosen transport" .-> CONTROL
+    UDP & TCP & CONTROL & FILE & MEDIA --> EXCHANGE["Exchange with approved peer<br/>Host coordinates subscriptions and session lifetime"]
+
+    subgraph LIFECYCLE["MAUI window lifecycle while operation is active"]
+        DEACT["Deactivated: focus lost<br/>Not necessarily background; do not suspend"]
+        STOP["Stopped: one tracked window hidden"]
+        DESTROY["Destroying: detach that window"]
+        BG["Backgrounding: no automatic connection action"]
+        VIS{"Any tracked window<br/>still visible?"}
+        POLICY{"Background policy?"}
+        SUSPEND["Foreground-only: cancel and drain runner<br/>Supervisor enters Suspended"]
+        RESUME["Resumed: tracked window visible again<br/>Restart only if operation remains desired"]
+        KEEP["Android foreground operation may continue<br/>subject to OS and network restrictions"]
+        PLAIN["Other platforms or continuation flag alone:<br/>no native background guarantee"]
+        STOP --> VIS
+        DESTROY --> VIS
+        VIS -->|"Yes"| DEACT
+        VIS -->|"No"| POLICY
+        POLICY -->|"Foreground-only"| SUSPEND
+        POLICY -->|"Android service"| KEEP
+        POLICY -->|"Other background execution"| PLAIN
+        SUSPEND -->|"Visible window resumes"| RESUME
+    end
+    EXCHANGE -. "Lifecycle events" .-> DEACT
+    EXCHANGE -. "Lifecycle events" .-> STOP
+    EXCHANGE -. "Lifecycle events" .-> DESTROY
+    EXCHANGE -. "Lifecycle events" .-> BG
+    RESUME --> RUN
+    KEEP -. "Network loss or Doze can interrupt work" .-> OUTCOME
+    PLAIN -. "Network interruption may reach runner" .-> OUTCOME
+    DEACT -. "Operation continues while permitted" .-> EXCHANGE
+    BG -. "No automatic start or stop" .-> EXCHANGE
+
+    EXCHANGE --> OUTCOME{"Runner outcome or<br/>explicit user stop"}
+    OUTCOME -->|"Transient; host returns Retry"| RETRY["Dispose prior session; bounded exponential delay<br/>Fresh attempt and authorization"]
+    RETRY --> RUN
+    OUTCOME -->|"Complete or failure"| DONE["No automatic retry<br/>Android wrapper stops its service"]
+    OUTCOME -->|"User stop / dispose"| CLOSE["Cancel and drain runner; release owned resources<br/>Android wrapper stops its service"]
+    SERVICE -. "Service stopped in process" .-> CLOSE
+    DEAD["OS or user terminates process<br/>No callback or automatic credential restoration guaranteed"] -. "Later explicit start" .-> U
+    KEEP -. "Possible process termination" .-> DEAD
+
+    NOTE["Security: host owns discovery, consent, peer identity and authorization.<br/>Serial buses and RTP do not by themselves provide authenticated encryption.<br/>No delivery guarantee, NAT traversal, or uninterrupted background socket is implied.<br/>Android foreground behavior is not yet device-qualified."]
+    NOTE -. "Applies to all paths" .-> RUN

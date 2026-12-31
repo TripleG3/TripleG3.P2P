@@ -21,6 +21,8 @@ jobs:
     env:
       SOLUTION_PATH: TripleG3.P2P.slnx
       PROJECT_PATH: src/TripleG3.P2P/TripleG3.P2P.csproj
+      MAUI_PROJECT: src/TripleG3.P2P.Maui/TripleG3.P2P.Maui.csproj
+      MAUI_TEST_PROJECT: tests/TripleG3.P2P.Maui.Tests/TripleG3.P2P.Maui.Tests.csproj
       UNIT_TEST_PROJECT: tests/TripleG3.P2P.UnitTests/TripleG3.P2P.UnitTests.csproj
       INTEGRATION_TEST_PROJECT: tests/TripleG3.P2P.IntegrationTests/TripleG3.P2P.IntegrationTests.csproj
       SQL_TEST_PROJECT: tests/TripleG3.P2P.SqlServer.Tests/TripleG3.P2P.SqlServer.Tests.csproj
@@ -37,7 +39,13 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      - name: Install MAUI Android workload
+        shell: pwsh
+        run: dotnet workload install maui-android
 
       - name: Restore
         shell: pwsh
@@ -62,6 +70,18 @@ jobs:
           if ($null -eq $latestStable -or [Version]$version -le $latestStable) {
             throw "Candidate version $version must be newer than NuGet's latest stable version $latestStable."
           }
+          foreach ($id in @('tripleg3.p2p.sqlserver', 'tripleg3.p2p.maui')) {
+            try {
+              $index = Invoke-RestMethod -Uri "https://api.nuget.org/v3-flatcontainer/$id/index.json" -ErrorAction Stop
+            } catch {
+              if ($null -ne $_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) { continue }
+              throw
+            }
+            $latest = @($index.versions | Where-Object { $_ -match '^\d+\.\d+\.\d+$' } | ForEach-Object { [Version]$_ } | Sort-Object -Descending)[0]
+            if ($null -ne $latest -and [Version]$version -le $latest) {
+              throw "Candidate version $version must be newer than $id version $latest."
+            }
+          }
           Write-Host "Resolved release package version: $version (base $baseVersion; workflow offset 25)"
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
@@ -80,6 +100,10 @@ jobs:
       - name: Unit test (Release)
         shell: pwsh
         run: dotnet test $env:UNIT_TEST_PROJECT -c Release --no-build --no-restore --logger "trx;LogFilePrefix=unit-release" --results-directory $env:TEST_RESULTS_PATH
+
+      - name: MAUI lifecycle test (Release)
+        shell: pwsh
+        run: dotnet test $env:MAUI_TEST_PROJECT -c Release --no-build --no-restore --logger "trx;LogFilePrefix=maui-release" --results-directory $env:TEST_RESULTS_PATH
 
       - name: Integration test (Release)
         shell: pwsh
@@ -111,6 +135,14 @@ jobs:
       - name: Pack SQL authority provider
         shell: pwsh
         run: dotnet pack src/TripleG3.P2P.SqlServer/TripleG3.P2P.SqlServer.csproj -c Release --no-build --no-restore -p:ContinuousIntegrationBuild=true -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }} -o $env:ARTIFACTS_PATH
+
+      - name: Pack MAUI integration
+        shell: pwsh
+        run: dotnet pack $env:MAUI_PROJECT -c Release --no-build --no-restore -p:ContinuousIntegrationBuild=true -p:GeneratePackageOnBuild=false -p:IncludeSourceRevisionInInformationalVersion=false -p:Version=${{ steps.version.outputs.version }} -o $env:ARTIFACTS_PATH
+
+      - name: Validate MAUI integration package
+        shell: pwsh
+        run: ./eng/Validate-MauiPackage.ps1 -PackageDirectory $env:ARTIFACTS_PATH -ExpectedVersion '${{ steps.version.outputs.version }}'
 
       - name: Validate package
         shell: pwsh
@@ -153,8 +185,9 @@ jobs:
           $packages = @(
             Get-Item -LiteralPath (Join-Path $env:ARTIFACTS_PATH 'TripleG3.P2P.${{ steps.version.outputs.version }}.nupkg')
             Get-Item -LiteralPath (Join-Path $env:ARTIFACTS_PATH 'TripleG3.P2P.SqlServer.${{ steps.version.outputs.version }}.nupkg')
+            Get-Item -LiteralPath (Join-Path $env:ARTIFACTS_PATH 'TripleG3.P2P.Maui.${{ steps.version.outputs.version }}.nupkg')
           )
-          if ($packages.Count -ne 2) { throw 'Expected both core and SQL provider packages.' }
+          if ($packages.Count -ne 3) { throw 'Expected core, SQL provider, and MAUI integration packages.' }
 
           foreach ($package in $packages) {
             dotnet nuget push $package.FullName --api-key $env:NUGET_API_KEY --source $env:NUGET_SOURCE --skip-duplicate
