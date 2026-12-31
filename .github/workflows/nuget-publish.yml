@@ -102,9 +102,9 @@ jobs:
       - name: Build synthetic peer fixtures (Release)
         shell: pwsh
         run: |
-          dotnet build tests/TripleG3.P2P.Android.Fixture/TripleG3.P2P.Android.Fixture.csproj -c Release --no-restore -warnaserror -p:GeneratePackageOnBuild=false -p:Version=${{ steps.version.outputs.version }}
+          dotnet build tests/TripleG3.P2P.Android.Fixture/TripleG3.P2P.Android.Fixture.csproj -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:IncludeSourceRevisionInInformationalVersion=false -p:GeneratePackageOnBuild=false -p:Version=${{ steps.version.outputs.version }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet build tests/TripleG3.P2P.Android.PeerFixture/TripleG3.P2P.Android.PeerFixture.csproj -c Release --no-restore -warnaserror -p:GeneratePackageOnBuild=false -p:Version=${{ steps.version.outputs.version }}
+          dotnet build tests/TripleG3.P2P.Android.PeerFixture/TripleG3.P2P.Android.PeerFixture.csproj -c Release --no-restore -warnaserror -p:ContinuousIntegrationBuild=true -p:IncludeSourceRevisionInInformationalVersion=false -p:GeneratePackageOnBuild=false -p:Version=${{ steps.version.outputs.version }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Unit test (Release)
